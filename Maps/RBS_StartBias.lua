@@ -52,7 +52,9 @@
 --     decides) unless every terrain of the group
 --     is a mountain (the stock validity check allows at most one impassable
 --     neighbour, none on a Balanced start); TERRAIN_COAST needs the start
---     plot next to sea water
+--     plot next to sea water (a body of at least COAST_MIN_SEA_PLOTS
+--     connected non-lake water plots, so not a small inland sea, unless
+--     the map has no body that large)
 --     (so a Harbor fits at the capital); features need FEATURE_MINIMUM, one
 --     of them adjacent (RARE_FEATURE_MINIMUM and no adjacency when the group
 --     holds a rare feature); resources RESOURCE_MINIMUM. So Canada and
@@ -84,7 +86,15 @@
 --     vary so much; the single-plot and weighted values are only logged.
 --     The plots within PREFERENCE_BAND_PERCENT of the best fertility
 --     form a band, and within the band the highest preference score wins,
---     then fertility, then plot index. A preference can tilt a start within
+--     then (CENTRE_PREFERENCE) the plot nearest the region's centre (the
+--     region's passable land plot nearest the average of their hex
+--     coordinates; within CENTRE_SLACK counts as at it), then fertility,
+--     then plot index. Enforced tiers and the preference score rank first,
+--     so the centre never costs a civilization its bias (a coastal civ
+--     stays on the coast, Mali in the desert), and the band keeps the
+--     quality; the balancing passes after the spreading (final top-up,
+--     strategic top-up, luxury balance, bonus evening) read the final
+--     plots. A preference can tilt a start within
 --     the band but never pull it below the band. Each civilization takes the
 --     free region whose best such plot ranks highest by (enforced tiers met,
 --     number of satisfying plots up to REGION_ROBUSTNESS_CAP, the region's
@@ -135,6 +145,61 @@
 --     when it has none to meet. The displaced civilizations take the plots
 --     left over. The stock script matches this way too, over plots chosen
 --     without any bias; here it only repairs what crowding spoiled.
+--   * Spreading. Each pick takes the best plot of its region whatever its
+--     place in the region, so some capitals sit at the stock minimum
+--     distance from a neighbour while others are far apart. After the
+--     re-matching, each civilization may move to another plot of the region
+--     its final plot came from, when that spreads the capitals more evenly:
+--     the list of every start's distance to its nearest neighbouring major,
+--     sorted from the smallest, with every distance above a target spacing
+--     counted as the target, must grow (compared from the smallest first,
+--     so the closest pair is pushed apart before the rest is evened out).
+--     The target is SPREAD_TARGET_PERCENT of the ideal spacing for the
+--     passable land per major (at least the stock buffer plus one), so a
+--     civilization already that far from every neighbour gains nothing by
+--     moving and the pass does not push starts to the map's edges to widen
+--     gaps that are already wide. A plot qualifies only if the civilization could have
+--     picked it (the stock checks, with its own desert and edge
+--     exceptions), it keeps the stock distance from every other major, and,
+--     against the plot the civilization held before the pass, its ring
+--     fertility (with its tile bonus) is at most SPREAD_FERTILITY_DROP
+--     lower, it meets at least as many enforced tiers and scores at least
+--     as high a preference; and the plot holds no resource or only a
+--     bonus resource (the final top-up removes it). Civilizations take
+--     one move at a time: each step finds every civilization's best
+--     qualifying plot and makes the single best move of them all (the
+--     largest capped list, then the plot nearest the one the civilization
+--     held before the pass, then more fertile, then lower plot index, then
+--     plan order), so of two crowded neighbours the one with the shorter
+--     fix moves; at most SPREAD_MAX_ROUNDS times as many steps as there
+--     are civilizations that may move, ending when no move grows the list. A
+--     start on a stock fallback plot, or handed out as a leftover, stays
+--     where it is. City-states are placed afterwards and see the moved
+--     starts.
+--   * Final top-up. The stock pick removes a bonus resource under the
+--     start and tops up food and production next to it; here that waits
+--     until every start is final, so it lands at the capital, not at a plot
+--     the re-matching or the spreading left. For each final start except
+--     a stock pick that passed every stock check, which the stock topped
+--     up already and which gets the food check alone (the stock never adds
+--     food); the stock fallback plot, which the stock does not top up, gets
+--     all of it: a bonus
+--     resource on the plot is removed; then, with the stock thresholds on
+--     the six neighbours' yields read before anything is added (food below
+--     7 or no neighbour with 3, production below 5 or no neighbour with 2),
+--     one food bonus and one production bonus are placed on a neighbour
+--     with no resource that is no start and may hold it. The stock food
+--     top-up never places anything (it compares a resource's index with a
+--     hash); here it works as intended. Food bonuses are those with the
+--     CLASS_FOOD tag, production bonuses those with CLASS_PRODUCTION, kept
+--     only when Resource_YieldChanges gives them that yield (the tags also
+--     cover Crabs, Maize and Copper, which give Gold alone); the pair is
+--     chosen by a key derived from the map seed, then plot index, then
+--     resource index, never with a draw from the map generator's random
+--     stream. With FINAL_TOP_UP off, each pick is topped up by the stock
+--     functions as before, and the spreading only moves to a plot with no
+--     resource and enough food and production that the stock top-up would
+--     add nothing there.
 --   * City-states by zone. The stock script places each city-state in a
 --     region the engine divides for city-states, at the region's most
 --     fertile plot that passes every check (passable, land, the distance
@@ -147,8 +212,12 @@
 --     plots, then the lower region index, and takes that zone's such plot
 --     that leaves the fewest other zones holding no more city-states
 --     without any such plot (every one within the city-state distance of
---     it), then the most fertile (the ring fertility the majors use;
---     lowest index on a tie). When no zone has one, the land outside every region is
+--     it), then one within MINOR_FERTILITY_BAND of the zone's most fertile
+--     such plot (the ring fertility the majors use), then the most open (the
+--     distance to the nearest major or city-state start, counted up to
+--     MINOR_OPEN_CAP), so city-states fill empty land instead of the
+--     fertile plots next to a capital, then the most fertile (lowest index
+--     on a tie). When no zone has one, the land outside every region is
 --     tried; then, by the same zone rule, the plots keeping both stock
 --     distances but failing a later check (the same look-ahead, then the
 --     most checks passed, then fertility); and when no land plot keeps both distances, the land
@@ -164,8 +233,29 @@
 
 RoseBetterStarts = RoseBetterStarts or {};
 
-local BIAS_VERSION = 5;
+local BIAS_VERSION = 9;
 local ENFORCE_START_BIASES = true;
+-- The spreading pass after the re-matching (see the header); false leaves
+-- every start where the picks and the re-matching put it.
+local SPREAD_STARTS = true;
+-- Spreading: the most a moved civilization's ring fertility (with its tile
+-- bonus, in the engine's units) may drop below the plot it held before the
+-- pass, and the step limit: at most SPREAD_MAX_ROUNDS times as many moves as
+-- there are civilizations that may move.
+local SPREAD_FERTILITY_DROP = 15;
+local SPREAD_MAX_ROUNDS = 8;
+-- Spreading: the target spacing, as a percentage of the ideal spacing (the
+-- distance between neighbouring centres when every major's share of the
+-- passable land is a perfect hexagon). Distances at or above the target count
+-- as the target, so only civilizations closer than it to a neighbour move.
+local SPREAD_TARGET_PERCENT = 75;
+-- The food and production top-up at each final start (see the header);
+-- false applies the stock top-up at each pick instead.
+local FINAL_TOP_UP = true;
+-- Added to a resource index in the top-up's tie-break key, so its keys never
+-- repeat those of the normalizer's placements (resource indices and 1000 +
+-- index).
+local TOP_UP_KEY_OFFSET = 2000;
 
 -- Tiers 1 and 2 are always required, all of them together; tier 3 only when
 -- it is the civilization's strongest tier; tiers 4 and 5 never.
@@ -225,6 +315,13 @@ local CIV_START_EDGE_PERCENT = {
 -- the plan without a plot that keeps the stock distance from its neighbours
 -- while the stock pick would still find one; 400 covers a Huge map's regions.
 local MAX_CANDIDATES_PER_REGION = 400;
+-- Centre preference (see the header): among a civilization's best plots
+-- (its enforced tiers, the fertility band, the crowding look-ahead and its
+-- preference score already decided), the one nearer its region's centre
+-- wins before the more fertile one. Plots within CENTRE_SLACK tiles of the
+-- centre count as at it. false ranks by fertility there, as before.
+local CENTRE_PREFERENCE = true;
+local CENTRE_SLACK = 2;
 
 local TERRAIN_MINIMUM = 4;
 local TERRAIN_ADJACENT_MINIMUM = 1;
@@ -233,6 +330,13 @@ local FEATURE_ADJACENT_MINIMUM = 1;
 local RARE_FEATURE_MINIMUM = 1;
 local RESOURCE_MINIMUM = 1;
 local COAST_MINIMUM = 1;
+-- A coast bias counts only water of a body of at least this many connected
+-- non-lake water plots, so a small enclosed inland sea (the engine calls a
+-- body a lake only below OCEAN_MIN_WATER_SIZE, 10) is not the sea a coastal
+-- civilization wants. 0 counts every non-lake water plot, as before; so
+-- does a map whose largest such body is smaller (EffectiveSeaMinimum), so
+-- coastal civilizations there still get the seas the map has.
+local COAST_MIN_SEA_PLOTS = 30;
 
 -- Regions are compared by how many satisfying plots they hold, capped here,
 -- so a region with one lone satisfying plot loses to one with several while
@@ -261,6 +365,7 @@ local EMPTY_PROFILE = { CivType = "NONE", Tiers = {}, RequiredTiers = {}, Strong
 local BaseSetStartMajor = nil;
 local BaseInitStartBias = nil;
 local BaseSetStartMinor = nil;
+local BaseRemoveBonus = nil;
 
 local function AddChecksum(checksum, value)
   return (checksum * 31 + value) % CHECKSUM_MODULUS;
@@ -271,6 +376,80 @@ local function YesNo(flag)
     return "yes";
   end
   return "no";
+end
+
+-- The size of each body of connected non-lake water, by plot index, built
+-- on first use (plot index order, neighbours in direction order) and reset
+-- when the regions are planned. Lakes and land read 0.
+local SeaSizes = nil;
+local EffectiveSeaMinimum = 0;
+
+local function SeaSizeAt(plotIndex)
+  if SeaSizes == nil then
+    SeaSizes = {};
+    local largest = 0;
+    local label = {};
+    local count = Map.GetPlotCount();
+    for first = 0, count - 1 do
+      local plot = Map.GetPlotByIndex(first);
+      if label[first] == nil and plot ~= nil and plot:IsWater() and not plot:IsLake() then
+        local body = { first };
+        label[first] = true;
+        local head = 1;
+        while head <= #body do
+          local current = Map.GetPlotByIndex(body[head]);
+          head = head + 1;
+          for direction = 0, DirectionTypes.NUM_DIRECTION_TYPES - 1, 1 do
+            local adjacent = Map.GetAdjacentPlot(current:GetX(), current:GetY(), direction);
+            if adjacent ~= nil then
+              local adjacentIndex = adjacent:GetIndex();
+              if label[adjacentIndex] == nil and adjacent:IsWater() and not adjacent:IsLake() then
+                label[adjacentIndex] = true;
+                body[#body + 1] = adjacentIndex;
+              end
+            end
+          end
+        end
+        for n = 1, #body do
+          SeaSizes[body[n]] = #body;
+        end
+        if #body > largest then
+          largest = #body;
+        end
+      end
+    end
+    EffectiveSeaMinimum = 0;
+    if largest >= COAST_MIN_SEA_PLOTS then
+      EffectiveSeaMinimum = COAST_MIN_SEA_PLOTS;
+    end
+  end
+  return SeaSizes[plotIndex] or 0;
+end
+
+-- Whether a plot is water a coast bias counts: non-lake water of a body of
+-- at least EffectiveSeaMinimum plots (the sizes are built first, which sets
+-- that minimum).
+local function IsSeaWater(plot, plotIndex)
+  if not plot:IsWater() or plot:IsLake() then
+    return false;
+  end
+  local size = SeaSizeAt(plotIndex);
+  return size >= EffectiveSeaMinimum;
+end
+
+-- The largest body of non-lake water next to a plot (0 when none).
+local function AdjacentSeaSize(plot)
+  local largest = 0;
+  for direction = 0, DirectionTypes.NUM_DIRECTION_TYPES - 1, 1 do
+    local adjacent = Map.GetAdjacentPlot(plot:GetX(), plot:GetY(), direction);
+    if adjacent ~= nil then
+      local size = SeaSizeAt(adjacent:GetIndex());
+      if size > largest then
+        largest = size;
+      end
+    end
+  end
+  return largest;
 end
 
 -- Plots within radius of a plot, the plot itself excluded, with the tile
@@ -304,7 +483,7 @@ local function CollectWithin(centerPlot, radius)
               Terrain = plot:GetTerrainType(),
               Feature = plot:GetFeatureType(),
               Resource = resource,
-              SeaWater = (plot:IsWater() and not plot:IsLake())
+              SeaWater = IsSeaWater(plot, plotIndex)
             };
           end
         end
@@ -939,14 +1118,127 @@ local function RingFertility(self, plot)
   return total;
 end
 
+-- The centre of a region: the region's passable land plot nearest the
+-- average of their hex coordinates, the lower plot index on a tie; nil when
+-- the region has no passable land. On a map that wraps east-west the columns
+-- are read from just after the widest run of columns holding none of the
+-- region's land (the lowest such run on a tie), so a region across the seam
+-- averages as one piece and a wide region is never folded; on a map that
+-- does not wrap they are read as they are. All in integers (distances to the
+-- average are compared multiplied by the plot count), so every machine
+-- agrees.
+local function RegionCentre(plotIndices)
+  if plotIndices == nil then
+    return nil;
+  end
+  local width = Map.GetGridSize();
+  local wraps = true;
+  if Map.IsWrapX ~= nil then
+    wraps = (Map.IsWrapX() == true);
+  end
+  local plots = {};
+  local used = {};
+  for n = 1, #plotIndices do
+    local plot = Map.GetPlotByIndex(plotIndices[n]);
+    if plot ~= nil and plot:IsWater() ~= true and plot:IsImpassable() ~= true then
+      plots[#plots + 1] = { PlotIndex = plotIndices[n], X = plot:GetX(), Y = plot:GetY() };
+      used[plot:GetX()] = true;
+    end
+  end
+  -- The column the unwrapped reading starts from.
+  local cut = 0;
+  if wraps then
+    local bestStart = nil;
+    local bestLength = 0;
+    for start = 0, width - 1 do
+      local before = (start - 1 + width) % width;
+      if used[start] ~= true and used[before] == true then
+        local length = 0;
+        while length < width and used[(start + length) % width] ~= true do
+          length = length + 1;
+        end
+        if length > bestLength then
+          bestLength = length;
+          bestStart = start;
+        end
+      end
+    end
+    if bestStart ~= nil then
+      cut = (bestStart + bestLength) % width;
+    end
+  end
+  local land = {};
+  local sumQ = 0;
+  local sumR = 0;
+  for n = 1, #plots do
+    local entry = plots[n];
+    local x = entry.X;
+    if wraps then
+      x = (x - cut + width) % width;
+    end
+    local q = x - math.floor(entry.Y / 2);
+    land[#land + 1] = { PlotIndex = entry.PlotIndex, Q = q, R = entry.Y };
+    sumQ = sumQ + q;
+    sumR = sumR + entry.Y;
+  end
+  local count = #land;
+  local best = nil;
+  local bestDistance = nil;
+  for n = 1, count do
+    local entry = land[n];
+    local dq = count * entry.Q - sumQ;
+    local dr = count * entry.R - sumR;
+    local distance = math.max(math.abs(dq), math.abs(dr), math.abs(dq + dr));
+    if bestDistance == nil or distance < bestDistance
+      or (distance == bestDistance and entry.PlotIndex < best) then
+      best = entry.PlotIndex;
+      bestDistance = distance;
+    end
+  end
+  return best;
+end
+
+-- For the offline tests.
+RoseBetterStarts.RegionCentre = RegionCentre;
+-- The neighbours of a plot a coast bias counts (sea water of a large enough
+-- body), through the same tile reading the bias rules use.
+RoseBetterStarts.CoastNeighbourCount = function(plotIndex)
+  local nearby = CollectWithin(Map.GetPlotByIndex(plotIndex), 1);
+  local count = 0;
+  for n = 1, #nearby do
+    if nearby[n].Distance == 1 and nearby[n].SeaWater then
+      count = count + 1;
+    end
+  end
+  return count;
+end;
+
+-- The region centres PlanMajorRegions found, by region index (for the log).
+local RegionCentres = {};
+
+-- A plot's distance from a region's recorded centre; -1 without one.
+local function CentreDistanceOf(regionIndex, plotIndex)
+  local centre = nil;
+  if regionIndex ~= nil then
+    centre = RegionCentres[regionIndex];
+  end
+  if centre == nil or plotIndex == nil then
+    return -1;
+  end
+  return Map.GetPlotDistance(plotIndex, centre);
+end
+
 -- Valid plots of one region by neighbourhood fertility, then plot index; at
 -- most MAX_CANDIDATES_PER_REGION of them. The engine's single-plot value
--- and its region-weighted value are kept for the log.
+-- and its region-weighted value are kept for the log; each candidate's
+-- distance from the region's centre (CentreDistance, 0 without a centre)
+-- serves the centre preference. Returns the candidates and the centre.
 local function CollectRegionCandidates(self, regionIndex, plotIndices)
   local candidates = {};
   if plotIndices == nil then
-    return candidates;
+    return candidates, nil;
   end
+  local centre = RegionCentre(plotIndices);
 
   -- Validity first (cheap engine checks), the ring value only for the
   -- plots that pass.
@@ -969,7 +1261,8 @@ local function CollectRegionCandidates(self, regionIndex, plotIndices)
           Blocked = false,
           DesertOnly = desertOnly,
           DesertCount = desert,
-          EdgeOnly = edgeOnly
+          EdgeOnly = edgeOnly,
+          CentreDistance = (centre ~= nil) and Map.GetPlotDistance(plotIndex, centre) or 0
         };
       end
     end
@@ -988,7 +1281,7 @@ local function CollectRegionCandidates(self, regionIndex, plotIndices)
     candidates[#candidates + 1] = valid[n];
   end
 
-  return candidates;
+  return candidates, centre;
 end
 
 local function RobustnessKey(best)
@@ -1050,11 +1343,21 @@ local function TileBonusFor(profile, candidate)
   return total;
 end
 
+-- A candidate's distance from its region's centre, less CENTRE_SLACK.
+local function CentreKey(entry)
+  local distance = entry.Candidate.CentreDistance or 0;
+  if distance <= CENTRE_SLACK then
+    return 0;
+  end
+  return distance - CENTRE_SLACK;
+end
+
 -- The best candidate for a profile with the given enforced tiers; with
 -- placedPlots, only candidates that keep the stock distance from them.
 -- Plots meeting the most enforced tiers come first (all of them when
 -- possible); among them, the plots within the preference band of the best
--- fertility compete by preference score, then fertility, then plot index.
+-- fertility compete by preference score, then (CENTRE_PREFERENCE) nearness
+-- to the region's centre, then fertility, then plot index.
 -- The result carries BestFertility (the fertility the civilization could
 -- have had without preferences), MetCount (the enforced tiers met) and
 -- SatisfyingCount (plots at that level). With a crowding function (pick
@@ -1142,6 +1445,8 @@ local function BestCandidateForCiv(profile, candidates, placedPlots, limit, enfo
       better = entry.Score > best.Score;
     elseif entry.Damage ~= best.Damage then
       better = entry.Damage < best.Damage;
+    elseif CENTRE_PREFERENCE and CentreKey(entry) ~= CentreKey(best) then
+      better = CentreKey(entry) < CentreKey(best);
     elseif entry.Fertility ~= best.Fertility then
       better = entry.Fertility > best.Fertility;
     else
@@ -1226,6 +1531,8 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
   local regions = {};
   local candidateTotal = 0;
   StockStartRows = { Min = self.uiStartMinY or 0, Max = self.uiStartMaxY or 0 };
+  RegionCentres = {};
+  SeaSizes = nil;
 
   for r = 0, regionCount - 1 do
     local plotIndices = nil;
@@ -1234,7 +1541,8 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
     else
       plotIndices = StartPositioner.GetMajorCivStartPlots(r);
     end
-    local candidates = CollectRegionCandidates(self, r, plotIndices);
+    local candidates, centre = CollectRegionCandidates(self, r, plotIndices);
+    RegionCentres[r] = centre;
     candidateTotal = candidateTotal + #candidates;
     regions[r] = { Index = r, Candidates = candidates };
     local weightedPositive = 0;
@@ -1262,6 +1570,7 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
       .. " weighted_positive=" .. tostring(weightedPositive)
       .. " desert_only=" .. tostring(desertOnly)
       .. " edge_only=" .. tostring(edgeOnly)
+      .. " centre=" .. tostring(centre or -1)
     );
   end
 
@@ -1785,6 +2094,8 @@ local function PrintPlaced(entry, plot)
     .. " desert=" .. tostring(entry.DesertCount or -1)
     .. " level=" .. tostring(entry.Level or "-")
     .. " edge=" .. YesNo(entry.EdgeOnly == true)
+    .. " centre_distance=" .. tostring(CentreDistanceOf(entry.Region, plotIndex))
+    .. " sea=" .. tostring(plotIndex ~= nil and AdjacentSeaSize(Map.GetPlotByIndex(plotIndex)) or 0)
   );
 end
 
@@ -1796,8 +2107,9 @@ end
 -- stock pick checks). When no valid plot keeps that distance, the stock pick
 -- decides, as it would without the mod. The stock side effects of a pick
 -- (removing a bonus resource under the start, topping up food and
--- production) are applied here, as the stock function applies them before
--- returning.
+-- production) wait for the final plot (FinalTopUp, after the spreading);
+-- with FINAL_TOP_UP off they are applied here, as the stock function
+-- applies them before returning. The stock pick applies its own either way.
 --
 -- Modes: BIAS, the enforced tiers are met at the chosen plot; UNMET, they
 -- could be met in some region, but every such plot was taken by an earlier
@@ -1832,6 +2144,8 @@ local function RoseSetStartMajor(self, plots, regionIndex)
       Mode = "BASE", Forced = false
     };
     plan.ByRegion[regionIndex] = entry;
+    plan.Unplanned = plan.Unplanned or {};
+    plan.Unplanned[#plan.Unplanned + 1] = entry;
   end
 
   local limit = MajorBufferLimit();
@@ -1853,8 +2167,10 @@ local function RoseSetStartMajor(self, plots, regionIndex)
   end
   if best ~= nil then
     local plot = best.Candidate.Plot;
-    self:__TryToRemoveBonusResource(plot);
-    self:__AddBonusFoodProduction(plot);
+    if not FINAL_TOP_UP then
+      self:__TryToRemoveBonusResource(plot);
+      self:__AddBonusFoodProduction(plot);
+    end
     entry.Plot = plot;
     entry.Satisfied = best.Satisfied;
     entry.Score = best.Score;
@@ -2139,10 +2455,702 @@ local function RematchStarts(self, plan)
   return finalPlot;
 end
 
+-- ---------------------------------------------------------------------------
+-- Spreading (see the header). Nothing here draws from the random stream or
+-- changes a tile; every loop runs over arrays in a fixed order.
+-- ---------------------------------------------------------------------------
+local SPREAD_FAR = 10000;  -- above any plot distance
+
+-- The neighbours of a plot the stock top-up (__AddBonusFoodProduction)
+-- reads, in direction order: every adjacent plot inside the grid.
+local function TopUpNeighbours(plot)
+  local neighbours = {};
+  local _, gridHeight = Map.GetGridSize();
+  for direction = 0, DirectionTypes.NUM_DIRECTION_TYPES - 1, 1 do
+    local adjacentPlot = Map.GetAdjacentPlot(plot:GetX(), plot:GetY(), direction);
+    if adjacentPlot ~= nil and adjacentPlot:GetX() >= 0 and adjacentPlot:GetY() < gridHeight then
+      neighbours[#neighbours + 1] = adjacentPlot;
+    end
+  end
+  return neighbours;
+end
+
+-- Ability yields the final top-up adds to a neighbour's own (the same
+-- abilities as CIV_TILE_BONUSES, at their real yield): Mother Russia +1
+-- Production and Canada's farms +1 Food on a tundra neighbour; Songs of the
+-- Jeli +1 Food at the City Center per desert neighbour, which joins the
+-- food total but no single neighbour's food.
+local TOP_UP_CIV_YIELDS = {
+  CIVILIZATION_RUSSIA = { Production = { TERRAIN_TUNDRA = 1, TERRAIN_TUNDRA_HILLS = 1 } },
+  CIVILIZATION_CANADA = { Food = { TERRAIN_TUNDRA = 1, TERRAIN_TUNDRA_HILLS = 1 } },
+  CIVILIZATION_MALI = { CenterFood = { TERRAIN_DESERT = 1, TERRAIN_DESERT_HILLS = 1 } }
+};
+
+-- The ability yields of a civilization as terrain index -> value per kind,
+-- or nil.
+local function TopUpCivYields(civType)
+  local spec = TOP_UP_CIV_YIELDS[civType or ""];
+  if spec == nil or GameInfo == nil or GameInfo.Terrains == nil then
+    return nil;
+  end
+  local out = {};
+  for _, kind in ipairs({ "Food", "Production", "CenterFood" }) do
+    local byIndex = {};
+    for terrainType, value in pairs(spec[kind] or {}) do
+      local row = GameInfo.Terrains[terrainType];
+      if row ~= nil then
+        byIndex[row.Index] = value;
+      end
+    end
+    out[kind] = byIndex;
+  end
+  return out;
+end
+
+-- The stock top-up's inputs at a plot, read as the tiles are now: the food
+-- and production of its neighbours, summed, and the largest of each; with
+-- civYields (TopUpCivYields), the civilization's ability yields included.
+local function TopUpYields(plot, civYields)
+  local food = 0;
+  local production = 0;
+  local maxFood = 0;
+  local maxProduction = 0;
+  local neighbours = TopUpNeighbours(plot);
+  for n = 1, #neighbours do
+    local adjacentFood = neighbours[n]:GetYield(g_YIELD_FOOD);
+    local adjacentProduction = neighbours[n]:GetYield(g_YIELD_PRODUCTION);
+    if civYields ~= nil then
+      local terrain = neighbours[n]:GetTerrainType();
+      adjacentFood = adjacentFood + (civYields.Food[terrain] or 0);
+      adjacentProduction = adjacentProduction + (civYields.Production[terrain] or 0);
+      food = food + (civYields.CenterFood[terrain] or 0);
+    end
+    food = food + adjacentFood;
+    production = production + adjacentProduction;
+    if adjacentFood > maxFood then
+      maxFood = adjacentFood;
+    end
+    if adjacentProduction > maxProduction then
+      maxProduction = adjacentProduction;
+    end
+  end
+  return food, maxFood, production, maxProduction;
+end
+
+-- The stock thresholds: whether the top-up adds food, and production.
+local function TopUpNeeds(food, maxFood, production, maxProduction)
+  return (food < 7 or maxFood < 3), (production < 5 or maxProduction < 2);
+end
+
+-- Whether the stock top-up would add anything at a plot (used by the
+-- spreading with FINAL_TOP_UP off, when a moved start gets no top-up).
+local function NeedsTopUp(plot)
+  local needFood, needProduction = TopUpNeeds(TopUpYields(plot));
+  return needFood or needProduction;
+end
+
+-- True when the sorted list left is larger than right (same length),
+-- compared from the first element.
+local function SpreadGreater(left, right)
+  for n = 1, #left do
+    if left[n] ~= right[n] then
+      return left[n] > right[n];
+    end
+  end
+  return false;
+end
+
+-- A sorted list with every value above target lowered to it (still sorted).
+local function SpreadCapped(list, target)
+  local out = {};
+  for n = 1, #list do
+    out[n] = math.min(list[n], target);
+  end
+  return out;
+end
+
+-- The spreading target (see SPREAD_TARGET_PERCENT): with a passable land
+-- plots per major, a hexagon of radius r holds 3r^2 + 3r + 1 plots and its
+-- neighbours' centres lie 2r + 1 away, so the ideal spacing is
+-- sqrt((4a - 1) / 3). Never below the stock buffer plus one, the closest two
+-- majors may be. Integer arithmetic on the result, so every machine agrees.
+local function SpreadTarget(majorCount, limit)
+  local land = 0;
+  for plotIndex = 0, Map.GetPlotCount() - 1 do
+    local plot = Map.GetPlotByIndex(plotIndex);
+    if plot ~= nil and plot:IsWater() ~= true and plot:IsImpassable() ~= true then
+      land = land + 1;
+    end
+  end
+  local target = limit + 1;
+  if majorCount > 0 then
+    -- The largest whole spacing s with s^2 <= (4a - 1) / 3 * percent^2 / 100^2,
+    -- in integers: 3 * 10000 * s^2 <= (4 * land / majors - 1) * percent^2,
+    -- with land / majors kept as a fraction.
+    local percentSquared = SPREAD_TARGET_PERCENT * SPREAD_TARGET_PERCENT;
+    local rhs = (4 * land - majorCount) * percentSquared;
+    local s = 0;
+    while 30000 * majorCount * (s + 1) * (s + 1) <= rhs do
+      s = s + 1;
+    end
+    if s > target then
+      target = s;
+    end
+  end
+  return target, land;
+end
+
+-- The spreading pass over the final plots. finalPlot (listIndex -> plot) is
+-- updated in place, and so are the stock lists of placed starts
+-- (majorStartPlots, majorCopy) that the city-state buffers, the leftover
+-- hand-out and the Balanced resources read. A civilization moves only within
+-- the candidates of the region whose pick its final plot is; a start on a
+-- stock fallback plot, one no plan entry holds (the safety-net leftover:
+-- a civilization re-matched onto another entry's pick can move) and one whose
+-- plot is not among its region's candidates stay fixed. Prints one
+-- RBS_SPREAD line per move and the RBS_SPREAD_END summary; returns the
+-- number of moves and the smallest nearest-neighbour distance after the pass.
+local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
+  local limit = MajorBufferLimit();
+
+  -- Slots: every placed start, in the stock list's order.
+  local slots = {};
+  local slotOf = {};
+  local majorCopy = self.majorCopy or {};
+  for n = 1, #majorCopy do
+    local plot = majorCopy[n];
+    slots[n] = { Plot = plot, PlotIndex = plot:GetIndex(), Taken = false };
+    if slotOf[plot:GetIndex()] == nil then
+      slotOf[plot:GetIndex()] = n;
+    end
+  end
+  local count = #slots;
+
+  -- The entry whose own pick (not the stock pick) is each plot: its region's
+  -- candidates are where the holder of that plot may move.
+  local order = plan.Order or {};
+  local picker = {};
+  for n = 1, #order do
+    local entry = plan.ByListIndex[order[n]];
+    if entry ~= nil and entry.Plot ~= nil then
+      picker[entry.Plot:GetIndex()] = entry;
+    end
+  end
+
+  -- A civilization's view of a candidate's fertility: the ring value plus its
+  -- tile bonus, as on its RBS_BIAS_PLACED line.
+  local function FertilityOf(profile, candidate)
+    if candidate.Nearby == nil then
+      candidate.Nearby = CollectWithin(candidate.Plot, TERRAIN_RANGE);
+    end
+    return candidate.Fertility + TileBonusFor(profile, candidate);
+  end
+  -- Enforced tiers met and preference score at a plot, from its tiles as they
+  -- are now (as the re-matching reads them).
+  local nearbyNow = {};
+  local function Evaluate(mover, plot)
+    local plotIndex = plot:GetIndex();
+    if nearbyNow[plotIndex] == nil then
+      nearbyNow[plotIndex] = CollectWithin(plot, TERRAIN_RANGE);
+    end
+    local flags, score = EvaluatePlot(mover.Profile, plot, nearbyNow[plotIndex]);
+    local all, met = TiersMet(flags, mover.Enforced);
+    return all, met, score;
+  end
+
+  local movers = {};
+  for n = 1, #order do
+    local entry = plan.ByListIndex[order[n]];
+    local plot = nil;
+    if entry ~= nil then
+      plot = finalPlot[entry.ListIndex];
+    end
+    local s = nil;
+    if plot ~= nil then
+      s = slotOf[plot:GetIndex()];
+    end
+    if s ~= nil and not slots[s].Taken then
+      slots[s].Taken = true;
+      local owner = picker[plot:GetIndex()];
+      if fallbackPlots[plot:GetIndex()] ~= true and owner ~= nil then
+        local candidates = owner.Candidates or {};
+        local current = nil;
+        for c = 1, #candidates do
+          if candidates[c].PlotIndex == plot:GetIndex() then
+            current = candidates[c];
+            break;
+          end
+        end
+        if current ~= nil then
+          local mover = {
+            Entry = entry,
+            Slot = s,
+            Candidates = candidates,
+            Profile = entry.Profile or EMPTY_PROFILE,
+            Enforced = entry.Enforced or {},
+            OrigPlotIndex = plot:GetIndex()
+          };
+          local _, met, score = Evaluate(mover, plot);
+          mover.OrigMet = met;
+          mover.OrigScore = score;
+          mover.Fertility = FertilityOf(mover.Profile, current);
+          mover.FloorFertility = mover.Fertility - SPREAD_FERTILITY_DROP;
+          movers[#movers + 1] = mover;
+        end
+      end
+    end
+  end
+
+  -- Pairwise distances between the slots, and each slot's nearest neighbour
+  -- (skip: a slot left out, the one about to move).
+  local dist = {};
+  for a = 1, count do
+    dist[a] = {};
+  end
+  for a = 1, count do
+    for b = a + 1, count do
+      local d = Map.GetPlotDistance(slots[a].PlotIndex, slots[b].PlotIndex);
+      dist[a][b] = d;
+      dist[b][a] = d;
+    end
+  end
+  local function NearestOf(a, skip)
+    local nearest = SPREAD_FAR;
+    for b = 1, count do
+      if b ~= a and b ~= skip and dist[a][b] < nearest then
+        nearest = dist[a][b];
+      end
+    end
+    return nearest;
+  end
+  local function NearestList()
+    local list = {};
+    for a = 1, count do
+      list[a] = NearestOf(a, nil);
+    end
+    table.sort(list);
+    return list;
+  end
+
+  local target, land = SpreadTarget(count, limit);
+  local before = NearestList();
+  local current = before;
+  local currentCapped = SpreadCapped(current, target);
+  local moves = 0;
+  local rounds = 0;
+  -- Options ordered by the capped list, then the shortest move from the plot
+  -- held before the pass, then fertility, then the lower plot index.
+  local function SpreadOptionGreater(left, right)
+    if SpreadGreater(left.Capped, right.Capped) then
+      return true;
+    elseif SpreadGreater(right.Capped, left.Capped) then
+      return false;
+    elseif left.Shift ~= right.Shift then
+      return left.Shift < right.Shift;
+    elseif left.Fertility ~= right.Fertility then
+      return left.Fertility > right.Fertility;
+    end
+    return left.Candidate.PlotIndex < right.Candidate.PlotIndex;
+  end
+
+  -- A mover's best usable option against the current starts, with whether
+  -- its enforced tiers are all met there; nil when no move grows the list.
+  local function BestSpreadOption(mover)
+    local a = mover.Slot;
+    -- Every other slot's nearest neighbour without this one, so a
+    -- candidate's list costs one distance per slot.
+    local without = {};
+    for b = 1, count do
+      if b ~= a then
+        without[b] = NearestOf(b, a);
+      end
+    end
+    local options = {};
+    local candidates = mover.Candidates;
+    for c = 1, #candidates do
+      local candidate = candidates[c];
+      if candidate.PlotIndex ~= slots[a].PlotIndex and AllowedFor(mover.Profile, candidate) then
+        local fertility = FertilityOf(mover.Profile, candidate);
+        if fertility >= mover.FloorFertility then
+          local list = {};
+          local own = SPREAD_FAR;
+          local spaced = true;
+          for b = 1, count do
+            if b ~= a then
+              local d = Map.GetPlotDistance(candidate.PlotIndex, slots[b].PlotIndex);
+              if d <= limit then
+                spaced = false;
+                break;
+              end
+              if d < own then
+                own = d;
+              end
+              local nearest = without[b];
+              if d < nearest then
+                nearest = d;
+              end
+              list[#list + 1] = nearest;
+            end
+          end
+          if spaced then
+            list[#list + 1] = own;
+            table.sort(list);
+            local capped = SpreadCapped(list, target);
+            if SpreadGreater(capped, currentCapped) then
+              options[#options + 1] = {
+                Candidate = candidate,
+                List = list,
+                Capped = capped,
+                Fertility = fertility,
+                Own = own,
+                Shift = Map.GetPlotDistance(candidate.PlotIndex, mover.OrigPlotIndex)
+              };
+            end
+          end
+        end
+      end
+    end
+    table.sort(options, SpreadOptionGreater);
+
+    for k = 1, #options do
+      local option = options[k];
+      local plot = option.Candidate.Plot;
+      -- With the final top-up, a bonus resource on the plot is removed
+      -- there later. Without it, the plot held before the pass already
+      -- had the stock pick's side effects, and any other plot must need
+      -- none, since nothing tops up a moved start.
+      local usable = false;
+      if FINAL_TOP_UP then
+        usable = plot:GetResourceCount() == 0 or self:__BonusResource(plot) == true;
+      else
+        usable = option.Candidate.PlotIndex == mover.OrigPlotIndex
+          or (plot:GetResourceCount() == 0 and not NeedsTopUp(plot));
+      end
+      if usable then
+        local all, met, score = Evaluate(mover, plot);
+        if met >= mover.OrigMet and score >= mover.OrigScore then
+          return option, all;
+        end
+      end
+    end
+    return nil, nil;
+  end
+
+  -- Each step makes the single best move over every mover (the order
+  -- above; the earlier mover in plan order on a full tie), so of two
+  -- crowded neighbours the one with the shorter fix moves.
+  if count >= 2 and #movers > 0 then
+    for step = 1, SPREAD_MAX_ROUNDS * #movers do
+      rounds = step;
+      local mover = nil;
+      local option = nil;
+      local all = nil;
+      for m = 1, #movers do
+        local candidateOption, candidateAll = BestSpreadOption(movers[m]);
+        if candidateOption ~= nil and (option == nil or SpreadOptionGreater(candidateOption, option)) then
+          mover = movers[m];
+          option = candidateOption;
+          all = candidateAll;
+        end
+      end
+      if option == nil then
+        break;
+      end
+      local a = mover.Slot;
+      local plot = option.Candidate.Plot;
+      local entry = mover.Entry;
+      local fromPlot = slots[a].Plot;
+      local fromIndex = slots[a].PlotIndex;
+      local nearestBefore = NearestOf(a, nil);
+      local fertilityBefore = mover.Fertility;
+      slots[a].Plot = plot;
+      slots[a].PlotIndex = plot:GetIndex();
+      for b = 1, count do
+        if b ~= a then
+          local d = Map.GetPlotDistance(slots[a].PlotIndex, slots[b].PlotIndex);
+          dist[a][b] = d;
+          dist[b][a] = d;
+        end
+      end
+      current = NearestList();
+      currentCapped = SpreadCapped(current, target);
+      mover.Fertility = option.Fertility;
+      finalPlot[entry.ListIndex] = plot;
+      entry.FinalPlot = plot;
+      entry.Spread = true;
+      if #mover.Enforced > 0 then
+        entry.Satisfied = all;
+      end
+      -- The stock lists of placed starts, same position.
+      local lists = { self.majorStartPlots or {}, majorCopy };
+      for l = 1, #lists do
+        local list = lists[l];
+        for n = 1, #list do
+          if list[n]:GetIndex() == fromIndex then
+            list[n] = plot;
+            break;
+          end
+        end
+      end
+      moves = moves + 1;
+      print(
+        "RBS_SPREAD player=" .. tostring(entry.PlayerID)
+        .. " civ=" .. tostring(entry.CivType)
+        .. " from=" .. tostring(fromPlot:GetIndex())
+        .. " to=" .. tostring(plot:GetIndex())
+        .. " nearest_before=" .. tostring(nearestBefore)
+        .. " nearest_after=" .. tostring(NearestOf(a, nil))
+        .. " fertility_before=" .. tostring(fertilityBefore)
+        .. " fertility_after=" .. tostring(option.Fertility)
+        .. " satisfied=" .. YesNo(entry.Satisfied)
+        .. " round=" .. tostring(step)
+      );
+    end
+  end
+
+  local minBefore = before[1] or SPREAD_FAR;
+  local minAfter = current[1] or SPREAD_FAR;
+  local parts = {};
+  for n = 1, #current do
+    parts[n] = tostring(current[n]);
+  end
+  print(
+    "RBS_SPREAD_END moves=" .. tostring(moves)
+    .. " rounds=" .. tostring(rounds)
+    .. " min_before=" .. tostring(minBefore)
+    .. " min_after=" .. tostring(minAfter)
+    .. " nearest=" .. table.concat(parts, ",")
+    .. " movers=" .. tostring(#movers)
+    .. " target=" .. tostring(target)
+    .. " land=" .. tostring(land)
+  );
+  return moves, minAfter;
+end
+
+-- ---------------------------------------------------------------------------
+-- Final top-up (see the header). Changes resources only, on and next to the
+-- final starts; nothing draws from the random stream, and every loop runs
+-- over arrays in a fixed order.
+-- ---------------------------------------------------------------------------
+
+-- The bonus resources the top-up may place, in resource index order: those
+-- tagged CLASS_FOOD (the food list) and CLASS_PRODUCTION (the production
+-- list), each kept only when Resource_YieldChanges, where the ruleset has
+-- it, gives that yield. Also every bonus resource's type by index (what a
+-- start's plot may not keep).
+local function LoadTopUpBonuses()
+  local tags = {};
+  if GameInfo.TypeTags ~= nil then
+    for row in GameInfo.TypeTags() do
+      if row.Type ~= nil and row.Tag ~= nil then
+        tags[row.Type] = tags[row.Type] or {};
+        tags[row.Type][row.Tag] = true;
+      end
+    end
+  end
+  local gains = nil;
+  if GameInfo.Resource_YieldChanges ~= nil then
+    gains = {};
+    for row in GameInfo.Resource_YieldChanges() do
+      if row.ResourceType ~= nil and row.YieldType ~= nil then
+        local byYield = gains[row.ResourceType] or {};
+        byYield[row.YieldType] = (byYield[row.YieldType] or 0) + (row.YieldChange or 0);
+        gains[row.ResourceType] = byYield;
+      end
+    end
+  end
+  local function Gives(resourceType, yieldType)
+    if gains == nil then
+      return true;
+    end
+    local byYield = gains[resourceType];
+    return byYield ~= nil and (byYield[yieldType] or 0) > 0;
+  end
+
+  local rows = {};
+  for row in GameInfo.Resources() do
+    if row.ResourceClassType == "RESOURCECLASS_BONUS" then
+      rows[#rows + 1] = row;
+    end
+  end
+  table.sort(rows, function(left, right)
+    return left.Index < right.Index;
+  end);
+  local food = {};
+  local production = {};
+  local bonusType = {};
+  for n = 1, #rows do
+    local row = rows[n];
+    local rowTags = tags[row.ResourceType] or {};
+    local bonus = { Index = row.Index, Type = row.ResourceType, Hash = row.Hash };
+    bonusType[row.Index] = row.ResourceType;
+    if rowTags.CLASS_FOOD == true and Gives(row.ResourceType, "YIELD_FOOD") then
+      food[#food + 1] = bonus;
+    end
+    if rowTags.CLASS_PRODUCTION == true and Gives(row.ResourceType, "YIELD_PRODUCTION") then
+      production[#production + 1] = bonus;
+    end
+  end
+  return food, production, bonusType;
+end
+
+-- Places one bonus of the list next to a start: among the neighbours the
+-- stock top-up reads that hold no resource, are passable, no natural wonder
+-- and no start, and the bonuses each may hold, the pair with the smallest
+-- seed-derived key, then the lower plot index, then the lower resource
+-- index. A placement is kept only when the plot reads it back; otherwise
+-- the next pair is tried. When no neighbour takes one, the plots two tiles
+-- from the start are tried the same way (the capital's own tiles whenever
+-- the other starts keep the stock major distance; a forced or stock
+-- fallback start can sit closer, as for the neighbours). Returns
+-- the placed pair and the ring (1 or 2), or nil.
+local function PlaceTopUpAmong(start, plots, bonuses, reserved, seed)
+  local options = {};
+  local neighbours = plots;
+  for n = 1, #neighbours do
+    local plot = neighbours[n];
+    local plotIndex = plot:GetIndex();
+    if plot:GetResourceCount() == 0 and not plot:IsImpassable() and not plot:IsNaturalWonder()
+      and reserved[plotIndex] ~= true then
+      for b = 1, #bonuses do
+        local bonus = bonuses[b];
+        if ResourceBuilder.CanHaveResource(plot, bonus.Hash) then
+          local key = 0;
+          if RoseBetterStarts.GetTieBreakKey ~= nil then
+            key = RoseBetterStarts.GetTieBreakKey(seed, start:GetIndex(), TOP_UP_KEY_OFFSET + bonus.Index, plotIndex);
+          end
+          options[#options + 1] = { Plot = plot, PlotIndex = plotIndex, Bonus = bonus, Key = key };
+        end
+      end
+    end
+  end
+  table.sort(options, function(left, right)
+    if left.Key ~= right.Key then
+      return left.Key < right.Key;
+    elseif left.PlotIndex ~= right.PlotIndex then
+      return left.PlotIndex < right.PlotIndex;
+    end
+    return left.Bonus.Index < right.Bonus.Index;
+  end);
+  for k = 1, #options do
+    local option = options[k];
+    ResourceBuilder.SetResourceType(option.Plot, option.Bonus.Hash, 1);
+    if option.Plot:GetResourceCount() > 0 and option.Plot:GetResourceType() == option.Bonus.Index then
+      return option;
+    end
+    if option.Plot:GetResourceCount() > 0 then
+      ResourceBuilder.SetResourceType(option.Plot, -1);
+    end
+  end
+  return nil;
+end
+
+local function PlaceTopUp(start, bonuses, reserved, seed)
+  local option = PlaceTopUpAmong(start, TopUpNeighbours(start), bonuses, reserved, seed);
+  if option ~= nil then
+    return option, 1;
+  end
+  local ring2 = {};
+  local nearby = CollectWithin(start, 2);
+  for n = 1, #nearby do
+    if nearby[n].Distance == 2 then
+      ring2[#ring2 + 1] = Map.GetPlotByIndex(nearby[n].PlotIndex);
+    end
+  end
+  option = PlaceTopUpAmong(start, ring2, bonuses, reserved, seed);
+  if option ~= nil then
+    return option, 2;
+  end
+  return nil, nil;
+end
+
+-- The top-up of every final major start. A stock pick that passed every
+-- stock check (in stockToppedUp) already had the stock removal and the stock
+-- production top-up, but never food (the stock food lookup finds nothing),
+-- so it gets the food check alone. Food and production are decided from the
+-- same reading of the neighbours, before either is added, as the stock
+-- function decides them; the production bonus goes to another neighbour,
+-- since the food bonus's plot then holds a resource. Prints one RBS_TOPUP
+-- line per start ("-": nothing to do, "none": needed but no plot within two
+-- tiles can hold one; ":ring2" marks a bonus placed two tiles out) and returns a checksum of what was removed and added.
+local function FinalTopUp(self, stockToppedUp)
+  local foodBonuses, productionBonuses, bonusType = LoadTopUpBonuses();
+  local seed = GetSeed();
+  local reserved = {};
+  for listIndex = 1, self.iNumMajorCivs do
+    local plot = self.playerStarts[listIndex][1];
+    if plot ~= nil then
+      reserved[plot:GetIndex()] = true;
+    end
+  end
+  local minorPlots = self.minorStartPlots or {};
+  for n = 1, #minorPlots do
+    reserved[minorPlots[n]:GetIndex()] = true;
+  end
+
+  local checksum = 17;
+  local done = {};
+  for listIndex = 1, self.iNumMajorCivs do
+    local plot = self.playerStarts[listIndex][1];
+    if plot ~= nil and done[plot:GetIndex()] ~= true then
+      done[plot:GetIndex()] = true;
+      local foodOnly = (stockToppedUp[plot:GetIndex()] == true);
+      local removed = "-";
+      local removedIndex = -1;
+      if not foodOnly and plot:GetResourceCount() > 0 and bonusType[plot:GetResourceType()] ~= nil then
+        removedIndex = plot:GetResourceType();
+        removed = bonusType[removedIndex];
+        ResourceBuilder.SetResourceType(plot, -1);
+      end
+      local civType = nil;
+      if PlayerConfigurations ~= nil and PlayerConfigurations[self.majorList[listIndex]] ~= nil then
+        civType = PlayerConfigurations[self.majorList[listIndex]]:GetCivilizationTypeName();
+      end
+      local food, maxFood, production, maxProduction = TopUpYields(plot, TopUpCivYields(civType));
+      local needFood, needProduction = TopUpNeeds(food, maxFood, production, maxProduction);
+      local labels = { "-", "-" };
+      local wanted = { needFood, needProduction and not foodOnly };
+      local lists = { foodBonuses, productionBonuses };
+      checksum = AddChecksum(checksum, plot:GetIndex() + 1);
+      checksum = AddChecksum(checksum, removedIndex + 1);
+      for k = 1, 2 do
+        if wanted[k] then
+          local option, ring = PlaceTopUp(plot, lists[k], reserved, seed);
+          if option ~= nil then
+            labels[k] = tostring(option.Bonus.Type) .. "@" .. tostring(option.PlotIndex);
+            if ring == 2 then
+              labels[k] = labels[k] .. ":ring2";
+            end
+            checksum = AddChecksum(checksum, option.PlotIndex + 1);
+            checksum = AddChecksum(checksum, option.Bonus.Index + 1);
+          else
+            labels[k] = "none";
+            checksum = AddChecksum(checksum, 0);
+          end
+        end
+      end
+      print(
+        "RBS_TOPUP player=" .. tostring(self.majorList[listIndex])
+        .. " plot=" .. tostring(plot:GetIndex())
+        .. " removed_bonus=" .. removed
+        .. " food_added=" .. labels[1]
+        .. " production_added=" .. labels[2]
+        .. " food_before=" .. tostring(food)
+        .. " maxfood_before=" .. tostring(maxFood)
+        .. " production_before=" .. tostring(production)
+        .. " maxprod_before=" .. tostring(maxProduction)
+        .. " stock=" .. YesNo(foodOnly)
+      );
+    end
+  end
+  return checksum;
+end
+
 -- Replaces AssignStartingPlots.__InitStartBias for majors: each civilization
--- gets the plot picked for it, after the final re-matching. The stock safety
--- net is kept: a start the plan did not assign goes to a civilization left
--- without one. Minors keep the stock matching.
+-- gets the plot picked for it, after the final re-matching and the spreading
+-- pass, and its food and production top-up there. The stock safety net is
+-- kept: a start the plan did not assign goes to a civilization left without
+-- one. Minors keep the stock matching.
 local function RoseInitStartBias(self, minor)
   if minor == true or not ENFORCE_START_BIASES or self.noStartBiases or self.RoseStartPlan == nil then
     return BaseInitStartBias(self, minor);
@@ -2164,12 +3172,33 @@ local function RoseInitStartBias(self, minor)
   -- stock distance, so the stock pick ran: usually its fallback plot, which
   -- fails a validity check): whoever ends on one is counted, since the
   -- re-matching may hand such a plot to another civilization.
+  -- Regions the plan did not see are included. The stock pick topped up
+  -- only a plot that passed every stock check (failed_check none); the
+  -- final top-up skips those and serves every other start, its fallback
+  -- plots included.
   local fallbackPlots = {};
+  local stockToppedUp = {};
+  local baseEntries = {};
   for listIndex = 1, self.iNumMajorCivs do
-    local entry = plan.ByListIndex[listIndex];
+    baseEntries[#baseEntries + 1] = plan.ByListIndex[listIndex];
+  end
+  for n = 1, #(plan.Unplanned or {}) do
+    baseEntries[#baseEntries + 1] = plan.Unplanned[n];
+  end
+  for n = 1, #baseEntries do
+    local entry = baseEntries[n];
     if entry ~= nil and entry.Mode == "BASE" and entry.BasePlot ~= nil then
       fallbackPlots[entry.BasePlot:GetIndex()] = true;
+      if entry.FailedCheck == "none" then
+        stockToppedUp[entry.BasePlot:GetIndex()] = true;
+      end
     end
+  end
+
+  local spreadMoves = nil;
+  local spreadMinimum = nil;
+  if SPREAD_STARTS then
+    spreadMoves, spreadMinimum = SpreadStarts(self, plan, finalPlot, fallbackPlots);
   end
 
   self.playerStarts = {};
@@ -2228,6 +3257,12 @@ local function RoseInitStartBias(self, minor)
     end
   end
 
+  local topUpChecksum = nil;
+  if FINAL_TOP_UP then
+    topUpChecksum = FinalTopUp(self, stockToppedUp);
+    self.RoseFinalTopUpDone = true;
+  end
+
   for listIndex = 1, self.iNumMajorCivs do
     local plot = self.playerStarts[listIndex][1];
     local plotIndex = -1;
@@ -2242,6 +3277,13 @@ local function RoseInitStartBias(self, minor)
     checksum = AddChecksum(checksum, self.majorList[listIndex] + 1);
     checksum = AddChecksum(checksum, plotIndex + 1);
     checksum = AddChecksum(checksum, satisfied);
+  end
+  if spreadMoves ~= nil then
+    checksum = AddChecksum(checksum, spreadMoves);
+    checksum = AddChecksum(checksum, spreadMinimum);
+  end
+  if topUpChecksum ~= nil then
+    checksum = AddChecksum(checksum, topUpChecksum);
   end
 
   RoseBetterStarts.BiasChecksum = checksum;
@@ -2395,6 +3437,13 @@ local MINOR_OUTSIDE_ZONE = -1;
 local MINOR_LEVEL_FULL = 2;
 local MINOR_LEVEL_SPACED = 1;
 local MINOR_LEVEL_LABELS = { [0] = "short", [1] = "spaced", [2] = "full" };
+-- At the full level, a zone's plots within MINOR_FERTILITY_BAND ring
+-- fertility of its most fertile one rank by openness first: the distance to
+-- the nearest start, major or city-state, counted up to MINOR_OPEN_CAP.
+-- false ranks them by fertility alone, as before.
+local MINOR_PREFER_OPEN = true;
+local MINOR_FERTILITY_BAND = 40;
+local MINOR_OPEN_CAP = 10;
 
 -- Every passable land plot a city-state may take, by zone (a plot listed by
 -- two regions belongs to the first). Per plot, what does not change while
@@ -2569,22 +3618,72 @@ local function MinorBoxes(record, groups, limit)
   return boxes;
 end
 
--- The zone's best plot at the level: fewest zones boxed in (MinorBoxes),
--- then by fertility at MINOR_LEVEL_FULL, by the stock checks it passes and
--- then fertility at MINOR_LEVEL_SPACED; the lowest plot index on a tie.
--- Returns the plot and its box count.
+-- How open a plot is: its distance to the nearest major or city-state start
+-- placed so far, capped at MINOR_OPEN_CAP.
+local function MinorOpenness(self, record)
+  local open = NearestDistance(record.PlotIndex, self.majorCopy);
+  local minor = NearestDistance(record.PlotIndex, self.minorStartPlots);
+  if minor >= 0 and (open < 0 or minor < open) then
+    open = minor;
+  end
+  if open < 0 or open > MINOR_OPEN_CAP then
+    open = MINOR_OPEN_CAP;
+  end
+  return open;
+end
+
+-- The zone's best plot at the level: fewest zones boxed in (MinorBoxes);
+-- then at MINOR_LEVEL_FULL, within MINOR_FERTILITY_BAND of the zone's most
+-- fertile plot at the level, the most open (MinorOpenness), then fertility;
+-- at MINOR_LEVEL_SPACED, by the stock checks it passes and then fertility;
+-- the lowest plot index on a tie. Returns the plot, its box count, its
+-- openness, whether it was in the band and how many of the zone's plots at
+-- the level were (nil for the last three below the full level).
 local function BestMinorRecord(self, plan, zone, level, limit)
   local groups = MinorZonesAtRisk(plan, zone, level);
   local best = nil;
   local bestRank = nil;
   local bestBoxes = 0;
+  local bestOpen = nil;
+  local bestInBand = nil;
+  local floor = nil;
+  local bandPlots = nil;
+  if level == MINOR_LEVEL_FULL and MINOR_PREFER_OPEN then
+    local top = nil;
+    for k = 1, #zone.Records do
+      local record = zone.Records[k];
+      if MinorLevel(record) >= level then
+        local fertility = MinorFertility(self, record);
+        if top == nil or fertility > top then
+          top = fertility;
+        end
+      end
+    end
+    if top ~= nil then
+      floor = top - MINOR_FERTILITY_BAND;
+      bandPlots = 0;
+      for k = 1, #zone.Records do
+        local record = zone.Records[k];
+        if MinorLevel(record) >= level and MinorFertility(self, record) >= floor then
+          bandPlots = bandPlots + 1;
+        end
+      end
+    end
+  end
   for k = 1, #zone.Records do
     local record = zone.Records[k];
     if MinorLevel(record) >= level then
       local boxes = MinorBoxes(record, groups, limit);
       local rank = nil;
-      if level == MINOR_LEVEL_FULL then
+      local open = nil;
+      local inBand = nil;
+      if level == MINOR_LEVEL_FULL and not MINOR_PREFER_OPEN then
         rank = { -boxes, MinorFertility(self, record), -record.PlotIndex };
+      elseif level == MINOR_LEVEL_FULL then
+        local fertility = MinorFertility(self, record);
+        open = MinorOpenness(self, record);
+        inBand = fertility >= floor;
+        rank = { -boxes, inBand and 1 or 0, open, fertility, -record.PlotIndex };
       else
         rank = MinorPlotRank(self, record.Plot, record.PlotIndex, MinorFertility(self, record));
         table.insert(rank, 1, -boxes);
@@ -2593,10 +3692,12 @@ local function BestMinorRecord(self, plan, zone, level, limit)
         best = record;
         bestRank = rank;
         bestBoxes = boxes;
+        bestOpen = open;
+        bestInBand = inBand;
       end
     end
   end
-  return best, bestBoxes;
+  return best, bestBoxes, bestOpen, bestInBand, bandPlots;
 end
 
 local function ZoneList(zones, field)
@@ -2629,6 +3730,9 @@ local function RoseSetStartMinor(self, plots)
   local record = nil;
   local level = 0;
   local boxes = 0;
+  local open = nil;
+  local inBand = nil;
+  local bandPlots = nil;
   local live = "-";
   for _, tryLevel in ipairs({ MINOR_LEVEL_FULL, MINOR_LEVEL_SPACED }) do
     local zone = ChooseMinorZone(plan.Zones, tryLevel);
@@ -2637,7 +3741,7 @@ local function RoseSetStartMinor(self, plots)
       zone = ChooseMinorZone({ plan.Outside }, tryLevel);
     end
     if zone ~= nil then
-      record, boxes = BestMinorRecord(self, plan, zone, tryLevel, minorLimit);
+      record, boxes, open, inBand, bandPlots = BestMinorRecord(self, plan, zone, tryLevel, minorLimit);
       level = tryLevel;
       break;
     end
@@ -2690,6 +3794,9 @@ local function RoseSetStartMinor(self, plots)
     .. " minor_distance=" .. tostring(NearestDistance(plot:GetIndex(), self.minorStartPlots))
     .. " fertility=" .. tostring(MinorFertility(self, record))
     .. " region_plots=" .. tostring(regionPlotCount)
+    .. " open=" .. (open ~= nil and tostring(open) or "-")
+    .. " in_band=" .. (inBand == nil and "-" or YesNo(inBand))
+    .. " band_plots=" .. (bandPlots ~= nil and tostring(bandPlots) or "-")
   );
   return plot;
 end
@@ -2722,6 +3829,21 @@ local function RoseInitStartBiasAll(self, minor)
   return RoseInitStartBias(self, minor);
 end
 
+-- The Balanced start's resource step (stock __AddResourcesBalanced) first
+-- calls __RemoveBonus at every major start, which deletes the first
+-- resource of any class within three tiles, in resource-table order: often
+-- the final top-up's bonus or a luxury. Its luxury and bonus additions
+-- compare one plot's fertility with thresholds no plot reaches, so nothing
+-- comes back. When the final top-up ran in this generation the removal is
+-- skipped; otherwise the stock removal runs.
+local function RoseRemoveBonus(self, plot)
+  if self.RoseFinalTopUpDone == true then
+    print("RBS_BALANCED_REMOVE_SKIPPED plot=" .. tostring(plot ~= nil and plot:GetIndex() or -1));
+    return;
+  end
+  return BaseRemoveBonus(self, plot);
+end
+
 function RoseBetterStarts.InstallStartBias()
   if RoseBetterStarts.StartBiasInstalled then
     return;
@@ -2742,4 +3864,8 @@ function RoseBetterStarts.InstallStartBias()
   AssignStartingPlots.__SetStartMajor = RoseSetStartMajor;
   AssignStartingPlots.__InitStartBias = RoseInitStartBiasAll;
   AssignStartingPlots.__SetStartMinor = RoseSetStartMinor;
+  if AssignStartingPlots.__RemoveBonus ~= nil then
+    BaseRemoveBonus = AssignStartingPlots.__RemoveBonus;
+    AssignStartingPlots.__RemoveBonus = RoseRemoveBonus;
+  end
 end
