@@ -1,6 +1,8 @@
 -- ===========================================================================
 -- Rose Better Starts
--- Deterministic, map-generation-only strategic resource normalization.
+-- Deterministic, map-generation-only strategic resource normalization, then
+-- a luxury floor and cap around each land start, then bonus resources that
+-- raise weak land starts toward the average start.
 -- ===========================================================================
 
 RoseBetterStarts = RoseBetterStarts or {};
@@ -10,12 +12,52 @@ include "RBS_StartBias";
 -- Equal-area regions on the maps that use them (installed per Create).
 include "RBS_EqualRegions";
 
-local VERSION = 8;
+local VERSION = 9;
+-- Diagnostic log lines (luxuries per start). Development copies keep them on;
+-- a release ships with false. They only print: nothing they compute reaches
+-- the map or the fingerprint, so peers with different settings still match.
+local RBS_VERBOSE_LOGS = false;
 local MAX_DISTANCE = 5;
 -- When no copy or legal plot lies within MAX_DISTANCE, rings
 -- MAX_DISTANCE + 1 to FALLBACK_DISTANCE are searched, nearest ring first,
 -- for a plot closer to this start than to any other start.
 local FALLBACK_DISTANCE = 10;
+-- Bonus evening, after every strategic top-up: each land start whose food
+-- and production score lies below the average of all land starts gets up to
+-- BONUS_MAX_PER_START bonus resources on empty plots within
+-- BONUS_MAX_DISTANCE that are closer to it than to any other start, and stops
+-- once it reaches the average. No terrain, feature or river changes. Off,
+-- nothing is added and neither the log nor the fingerprint has bonus fields.
+local BONUS_EVENING = true;
+local BONUS_MAX_PER_START = 3;
+local BONUS_MAX_DISTANCE = 2;
+-- The score counts the plots within this radius, the first ring at double
+-- weight (the ring shape of RingFertility in RBS_StartBias.lua). The start
+-- plot itself is left out, since the game sets a city centre's yields when
+-- the city is founded. BONUS_MAX_DISTANCE matches the radius.
+local BONUS_SCORE_RADIUS = 2;
+-- Added to a bonus resource's index in the tie-break key, so bonus picks
+-- never reuse the key sequence of a strategic placement.
+local BONUS_KEY_OFFSET = 1000;
+-- Luxury balance, after the strategic top-up and before the bonus evening
+-- (whose score then sees the final luxuries). Each land start gets at least
+-- LUXURY_MIN_TYPES distinct luxury types within LUXURY_RADIUS: a missing type
+-- is added at distance LUXURY_MIN_DISTANCE to LUXURY_RADIUS, chosen from the
+-- start's own surroundings (within LUXURY_LOCAL_DISTANCE), then its
+-- continent, then the map, never a type the map lacks. Then no more than
+-- LUXURY_MAX_TILES luxury tiles may lie within LUXURY_RADIUS; extra copies go
+-- first, farthest first. A second copy of a type gives no extra amenity,
+-- hence the count by type. Only resources change. Off, nothing changes and
+-- neither the log nor the fingerprint has luxury balance fields.
+local LUXURY_BALANCE = true;
+local LUXURY_RADIUS = 3;
+local LUXURY_MIN_DISTANCE = 2;
+local LUXURY_LOCAL_DISTANCE = 6;
+local LUXURY_MIN_TYPES = 2;
+local LUXURY_MAX_TILES = 3;
+-- Tie-break key offsets no other pass uses.
+local LUXURY_ADD_KEY_OFFSET = 3000;
+local LUXURY_REMOVE_KEY_OFFSET = 4000;
 local CHECKSUM_MODULUS = 2147483647;
 local MIX_MULTIPLIER = 48271;
 
@@ -624,7 +666,704 @@ local function EnsureResource(startRecord, resourceDefinition, resourceIndex, re
   return true;
 end
 
-local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts)
+local SCORED_YIELDS = { YIELD_FOOD = true, YIELD_PRODUCTION = true };
+
+-- Food plus production per type name from one yield-change table. A sum
+-- does not depend on the order the rows arrive in.
+local function SumScoredYields(changeTable, typeColumn)
+  local sums = {};
+  for row in changeTable() do
+    if SCORED_YIELDS[row.YieldType] == true then
+      local typeName = row[typeColumn];
+      sums[typeName] = (sums[typeName] or 0) + row.YieldChange;
+    end
+  end
+  return sums;
+end
+
+-- The same sums keyed by database index, the value the plot getters return.
+local function ScoredYieldsByIndex(infoTable, typeColumn, sums)
+  local byIndex = {};
+  for row in infoTable() do
+    byIndex[row.Index] = sums[row[typeColumn]] or 0;
+  end
+  return byIndex;
+end
+
+-- Terrain, feature and resource yields from the database (never
+-- plot:GetYield), and the bonus resources that add food or production, in
+-- index order. Nil when a table is missing.
+local function LoadBonusYields()
+  if GameInfo == nil
+    or GameInfo.Terrains == nil or GameInfo.Features == nil or GameInfo.Resources == nil
+    or GameInfo.Terrain_YieldChanges == nil or GameInfo.Feature_YieldChanges == nil
+    or GameInfo.Resource_YieldChanges == nil then
+    return nil;
+  end
+
+  local resourceSums = SumScoredYields(GameInfo.Resource_YieldChanges, "ResourceType");
+  local yields = {
+    Terrain = ScoredYieldsByIndex(GameInfo.Terrains, "TerrainType",
+      SumScoredYields(GameInfo.Terrain_YieldChanges, "TerrainType")),
+    Feature = ScoredYieldsByIndex(GameInfo.Features, "FeatureType",
+      SumScoredYields(GameInfo.Feature_YieldChanges, "FeatureType")),
+    Resource = ScoredYieldsByIndex(GameInfo.Resources, "ResourceType", resourceSums),
+    Bonuses = {}
+  };
+  -- Strategic resources add nothing before their reveal technology, so the
+  -- score leaves them out (the top-up has just placed some).
+  for row in GameInfo.Resources() do
+    if row.ResourceClassType == "RESOURCECLASS_STRATEGIC" then
+      yields.Resource[row.Index] = 0;
+    end
+  end
+
+  for row in GameInfo.Resources() do
+    local gain = resourceSums[row.ResourceType] or 0;
+    if row.ResourceClassType == "RESOURCECLASS_BONUS" and gain > 0 then
+      yields.Bonuses[#yields.Bonuses + 1] = {
+        Type = row.ResourceType,
+        Index = row.Index,
+        Hash = row.Hash,
+        Yield = gain
+      };
+    end
+  end
+  table.sort(yields.Bonuses, function(left, right)
+    return left.Index < right.Index;
+  end);
+
+  return yields;
+end
+
+-- An impassable plot counts 0; water counts with its own yields.
+local function PlotScoredYield(plot, yields)
+  if plot:IsImpassable() then
+    return 0;
+  end
+  local total = yields.Terrain[plot:GetTerrainType()] or 0;
+  local featureIndex = plot:GetFeatureType();
+  if featureIndex ~= nil and featureIndex >= 0 then
+    total = total + (yields.Feature[featureIndex] or 0);
+  end
+  if plot:GetResourceCount() > 0 then
+    total = total + (yields.Resource[plot:GetResourceType()] or 0);
+  end
+  return total;
+end
+
+local function ScoreWeight(distance)
+  if distance < 1 then
+    return 0;
+  elseif distance == 1 then
+    return 2;
+  elseif distance <= BONUS_SCORE_RADIUS then
+    return 1;
+  end
+  return 0;
+end
+
+-- Food or production a civilization's ability adds on a terrain, which the
+-- tile yields do not show (the same abilities as CIV_TILE_BONUSES in
+-- RBS_StartBias.lua, here at their real yield): Mother Russia +1 Production
+-- on tundra, Canada's farms on tundra +1 Food, Songs of the Jeli +1 Food at
+-- the City Center per adjacent desert (counted on the desert tile, first
+-- ring only). Faith is not scored.
+local CIV_SCORE_BONUSES = {
+  CIVILIZATION_RUSSIA = { MaxDistance = 2, Terrains = { TERRAIN_TUNDRA = 1, TERRAIN_TUNDRA_HILLS = 1 } },
+  CIVILIZATION_CANADA = { MaxDistance = 2, Terrains = { TERRAIN_TUNDRA = 1, TERRAIN_TUNDRA_HILLS = 1 } },
+  CIVILIZATION_MALI = { MaxDistance = 1, Terrains = { TERRAIN_DESERT = 1, TERRAIN_DESERT_HILLS = 1 } }
+};
+
+-- terrain index -> extra yield for the start's civilization, or nil.
+local function CivScoreBonus(startRecord)
+  if PlayerConfigurations == nil or GameInfo == nil or GameInfo.Terrains == nil then
+    return nil;
+  end
+  local config = PlayerConfigurations[startRecord.PlayerID];
+  if config == nil then
+    return nil;
+  end
+  local bonus = CIV_SCORE_BONUSES[config:GetCivilizationTypeName()];
+  if bonus == nil then
+    return nil;
+  end
+  local byIndex = {};
+  for terrainType, value in pairs(bonus.Terrains) do
+    local row = GameInfo.Terrains[terrainType];
+    if row ~= nil then
+      byIndex[row.Index] = value;
+    end
+  end
+  return { MaxDistance = bonus.MaxDistance, ByIndex = byIndex };
+end
+
+local function StartScore(startRecord, yields)
+  if startRecord.CivScoreBonus == nil then
+    startRecord.CivScoreBonus = CivScoreBonus(startRecord) or false;
+  end
+  local civBonus = startRecord.CivScoreBonus;
+  local nearby = startRecord.Nearby;
+  local total = 0;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    if entry.Distance <= BONUS_SCORE_RADIUS then
+      local value = PlotScoredYield(entry.Plot, yields);
+      if civBonus and entry.Distance <= civBonus.MaxDistance and not entry.Plot:IsImpassable() then
+        value = value + (civBonus.ByIndex[entry.Plot:GetTerrainType()] or 0);
+      end
+      total = total + ScoreWeight(entry.Distance) * value;
+    end
+  end
+  return total;
+end
+
+-- The legal (plot, bonus) pair with the largest score gain; ties go to the
+-- seed-derived key, then the plot index, then the resource index. A pair
+-- whose placement failed before is skipped. The plot must be closer to this
+-- start than to any other and, for a first-ring plot, also farther than
+-- BONUS_SCORE_RADIUS from every other start, so no bonus enters another
+-- start's score.
+local function FindBonusPair(startRecord, yields, reservedStartPlots, ownerStarts, seed, failedPairs)
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  local bonuses = yields.Bonuses;
+
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local distance = entry.Distance;
+    local plotIndex = entry.PlotIndex;
+    local weight = ScoreWeight(distance);
+    if distance >= 1
+      and distance <= BONUS_MAX_DISTANCE
+      and weight > 0
+      and reservedStartPlots[plotIndex] ~= true then
+      local plot = entry.Plot;
+      if not plot:IsImpassable()
+        and not plot:IsNaturalWonder()
+        and plot:GetResourceCount() == 0
+        and IsCloserThanOthers(plotIndex, math.max(distance, BONUS_SCORE_RADIUS), startRecord.PlotIndex, ownerStarts) then
+        for bonusNumber = 1, #bonuses do
+          local bonus = bonuses[bonusNumber];
+          local gain = weight * bonus.Yield;
+          if best == nil or gain >= best.Gain then
+            local key = GetTieBreakKey(seed, startRecord.PlotIndex, BONUS_KEY_OFFSET + bonus.Index, plotIndex);
+            local better = best == nil
+              or gain > best.Gain
+              or key < best.Key
+              or (key == best.Key and plotIndex < best.PlotIndex)
+              or (key == best.Key and plotIndex == best.PlotIndex and bonus.Index < best.Bonus.Index);
+            if better
+              and failedPairs[tostring(plotIndex) .. ":" .. tostring(bonus.Index)] ~= true
+              and ResourceBuilder.CanHaveResource(plot, bonus.Hash) then
+              best = {
+                Plot = plot,
+                PlotIndex = plotIndex,
+                Distance = distance,
+                Bonus = bonus,
+                Gain = gain,
+                Key = key
+              };
+            end
+          end
+        end
+      end
+    end
+  end
+
+  return best;
+end
+
+-- The land starts with their scores, from the lowest score up (ties: plot
+-- index, then player), and the total score. Without yields every score is 0
+-- and the plot index decides.
+local function LandStartsByScore(starts, yields)
+  local land = {};
+  local total = 0;
+  for startNumber = 1, #starts do
+    local startRecord = starts[startNumber];
+    if not startRecord.Plot:IsWater() then
+      local score = 0;
+      if yields ~= nil then
+        score = StartScore(startRecord, yields);
+      end
+      land[#land + 1] = { Record = startRecord, Score = score };
+      total = total + score;
+    end
+  end
+
+  table.sort(land, function(left, right)
+    if left.Score ~= right.Score then
+      return left.Score < right.Score;
+    end
+    if left.Record.PlotIndex ~= right.Record.PlotIndex then
+      return left.Record.PlotIndex < right.Record.PlotIndex;
+    end
+    return left.Record.PlayerID < right.Record.PlayerID;
+  end);
+  return land, total;
+end
+
+-- Land starts from the lowest score up. The target is the average score of
+-- every land start before any bonus, rounded up, so score >= target exactly
+-- when score * starts >= total. A bonus plot lies outside every other
+-- start's score and reach (FindBonusPair), so it cannot change another
+-- start's result. Placed bonuses are appended to placements as
+-- { PlayerID, PlotIndex, ResourceIndex }.
+local function EvenBonusResources(starts, reservedStartPlots, ownerStarts, seed, placements)
+  local yields = LoadBonusYields();
+  if yields == nil then
+    print("RBS_BONUS_END target=-1 starts=0 raised=0 added=0 reason=NO_YIELD_TABLES");
+    return;
+  end
+
+  local land, total = LandStartsByScore(starts, yields);
+  if #land == 0 then
+    print("RBS_BONUS_END target=-1 starts=0 raised=0 added=0");
+    return;
+  end
+
+  local target = math.floor((total + #land - 1) / #land);
+
+  local raised = 0;
+  for landNumber = 1, #land do
+    local startRecord = land[landNumber].Record;
+    local score = land[landNumber].Score;
+    local added = 0;
+    local failedPairs = {};
+
+    while added < BONUS_MAX_PER_START and score < target do
+      local pair = FindBonusPair(startRecord, yields, reservedStartPlots, ownerStarts, seed, failedPairs);
+      if pair == nil then
+        break;
+      end
+
+      ResourceBuilder.SetResourceType(pair.Plot, pair.Bonus.Hash, 1);
+      local placedResourceIndex = pair.Plot:GetResourceType();
+      if placedResourceIndex ~= pair.Bonus.Index then
+        failedPairs[tostring(pair.PlotIndex) .. ":" .. tostring(pair.Bonus.Index)] = true;
+        print(
+          "RBS_BONUS_FAILED player=" .. tostring(startRecord.PlayerID)
+          .. " start=" .. tostring(startRecord.PlotIndex)
+          .. " resource=" .. pair.Bonus.Type
+          .. " plot=" .. tostring(pair.PlotIndex)
+          .. " expected_index=" .. tostring(pair.Bonus.Index)
+          .. " actual_index=" .. tostring(placedResourceIndex)
+        );
+      else
+        added = added + 1;
+        placements[#placements + 1] = {
+          PlayerID = startRecord.PlayerID,
+          PlotIndex = pair.PlotIndex,
+          ResourceIndex = pair.Bonus.Index
+        };
+        print(
+          "RBS_BONUS player=" .. tostring(startRecord.PlayerID)
+          .. " start=" .. tostring(startRecord.PlotIndex)
+          .. " resource=" .. pair.Bonus.Type
+          .. " plot=" .. tostring(pair.PlotIndex)
+          .. " distance=" .. tostring(pair.Distance)
+          .. " gain=" .. tostring(pair.Gain)
+        );
+      end
+      -- Read back from the map, so a failed placement that left another
+      -- resource still counts as it stands.
+      score = StartScore(startRecord, yields);
+    end
+
+    if added > 0 then
+      raised = raised + 1;
+    end
+    print(
+      "RBS_BONUS_START player=" .. tostring(startRecord.PlayerID)
+      .. " start=" .. tostring(startRecord.PlotIndex)
+      .. " score_before=" .. tostring(land[landNumber].Score)
+      .. " score_after=" .. tostring(score)
+      .. " target=" .. tostring(target)
+      .. " added=" .. tostring(added)
+    );
+  end
+
+  print(
+    "RBS_BONUS_END target=" .. tostring(target)
+    .. " starts=" .. tostring(#land)
+    .. " raised=" .. tostring(raised)
+    .. " added=" .. tostring(#placements)
+  );
+end
+
+local LUXURY_TIER_NAMES = { "local", "continent", "map" };
+
+-- The luxury tiles within LUXURY_RADIUS of a start on the current map, in
+-- plot-index order, with the copies per type and the distinct type count.
+local function LuxuryState(startRecord, luxuryByIndex)
+  local state = { Tiles = {}, Copies = {}, Types = 0 };
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    if entry.Distance <= LUXURY_RADIUS and entry.Plot:GetResourceCount() > 0 then
+      local resourceIndex = entry.Plot:GetResourceType();
+      if luxuryByIndex[resourceIndex] ~= nil then
+        state.Tiles[#state.Tiles + 1] = { Entry = entry, ResourceIndex = resourceIndex };
+        if state.Copies[resourceIndex] == nil then
+          state.Copies[resourceIndex] = 0;
+          state.Types = state.Types + 1;
+        end
+        state.Copies[resourceIndex] = state.Copies[resourceIndex] + 1;
+      end
+    end
+  end
+  return state;
+end
+
+-- The luxury types within LUXURY_LOCAL_DISTANCE of a start: its own
+-- surroundings.
+local function LocalLuxuryTypes(startRecord, luxuryByIndex)
+  local localTypes = {};
+  local around = CollectNearbyPlots(startRecord.Plot, 0, LUXURY_LOCAL_DISTANCE);
+  for n = 1, #around do
+    local plot = around[n].Plot;
+    if plot:GetResourceCount() > 0 and luxuryByIndex[plot:GetResourceType()] ~= nil then
+      localTypes[plot:GetResourceType()] = true;
+    end
+  end
+  return localTypes;
+end
+
+-- The types the floor may add, in index order, each with its tier: 1 when
+-- the type is in localTypes, 2 when it lies on the start's continent, 3 when
+-- it lies anywhere on the map. Types already within LUXURY_RADIUS are left
+-- out.
+local function LuxuryCandidateTypes(state, luxuries, localTypes, onContinent, onMap)
+  local candidates = {};
+  for luxuryNumber = 1, #luxuries do
+    local luxury = luxuries[luxuryNumber];
+    if state.Copies[luxury.Index] == nil then
+      local tier = nil;
+      if localTypes[luxury.Index] == true then
+        tier = 1;
+      elseif onContinent ~= nil and onContinent[luxury.Index] == true then
+        tier = 2;
+      elseif onMap[luxury.Index] == true then
+        tier = 3;
+      end
+      if tier ~= nil then
+        candidates[#candidates + 1] = { Luxury = luxury, Tier = tier };
+      end
+    end
+  end
+  return candidates;
+end
+
+-- The pair to add: lowest tier, then the seed-derived key, then plot index,
+-- then resource index. The plot lies LUXURY_MIN_DISTANCE to LUXURY_RADIUS
+-- from the start and farther than LUXURY_RADIUS from every other start, so
+-- it can never enter another start's count.
+local function FindLuxuryPair(startRecord, candidates, reservedStartPlots, ownerStarts, seed, failedPairs)
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local plotIndex = entry.PlotIndex;
+    if entry.Distance >= LUXURY_MIN_DISTANCE
+      and entry.Distance <= LUXURY_RADIUS
+      and reservedStartPlots[plotIndex] ~= true then
+      local plot = entry.Plot;
+      if not plot:IsImpassable()
+        and not plot:IsNaturalWonder()
+        and plot:GetResourceCount() == 0
+        and IsCloserThanOthers(plotIndex, LUXURY_RADIUS, startRecord.PlotIndex, ownerStarts) then
+        for candidateNumber = 1, #candidates do
+          local candidate = candidates[candidateNumber];
+          local luxury = candidate.Luxury;
+          if best == nil or candidate.Tier <= best.Tier then
+            local key = GetTieBreakKey(seed, startRecord.PlotIndex, LUXURY_ADD_KEY_OFFSET + luxury.Index, plotIndex);
+            local better = best == nil
+              or candidate.Tier < best.Tier
+              or key < best.Key
+              or (key == best.Key and plotIndex < best.PlotIndex)
+              or (key == best.Key and plotIndex == best.PlotIndex and luxury.Index < best.Luxury.Index);
+            if better
+              and failedPairs[tostring(plotIndex) .. ":" .. tostring(luxury.Index)] ~= true
+              and ResourceBuilder.CanHaveResource(plot, luxury.Hash) then
+              best = {
+                Plot = plot,
+                PlotIndex = plotIndex,
+                Luxury = luxury,
+                Tier = candidate.Tier,
+                Key = key
+              };
+            end
+          end
+        end
+      end
+    end
+  end
+  return best;
+end
+
+-- The tile to remove: a copy of a type with another copy within
+-- LUXURY_RADIUS first, then a distinct type; farthest first, then the
+-- seed-derived key, then plot index. Only tiles farther than LUXURY_RADIUS
+-- from every other start, so a neighbour's luxury is never touched, and
+-- never a removal that would leave fewer than LUXURY_MIN_TYPES types.
+local function FindLuxuryRemoval(startRecord, state, reservedStartPlots, ownerStarts, seed, failedRemovals)
+  local best = nil;
+  for tileNumber = 1, #state.Tiles do
+    local tile = state.Tiles[tileNumber];
+    local entry = tile.Entry;
+    local plotIndex = entry.PlotIndex;
+    local duplicate = state.Copies[tile.ResourceIndex] > 1;
+    if reservedStartPlots[plotIndex] ~= true
+      and failedRemovals[plotIndex] ~= true
+      and (duplicate or state.Types - 1 >= LUXURY_MIN_TYPES)
+      and IsCloserThanOthers(plotIndex, LUXURY_RADIUS, startRecord.PlotIndex, ownerStarts) then
+      local group = duplicate and 0 or 1;
+      local key = GetTieBreakKey(seed, startRecord.PlotIndex, LUXURY_REMOVE_KEY_OFFSET + tile.ResourceIndex, plotIndex);
+      local better = best == nil
+        or group < best.Group
+        or (group == best.Group and entry.Distance > best.Distance)
+        or (group == best.Group and entry.Distance == best.Distance and key < best.Key)
+        or (group == best.Group and entry.Distance == best.Distance and key == best.Key and plotIndex < best.PlotIndex);
+      if better then
+        best = {
+          Plot = entry.Plot,
+          PlotIndex = plotIndex,
+          Distance = entry.Distance,
+          ResourceIndex = tile.ResourceIndex,
+          Group = group,
+          Key = key
+        };
+      end
+    end
+  end
+  return best;
+end
+
+-- Land starts in the bonus pass's order (score from the lowest up, on the
+-- map before any luxury change). The types present around each start, on
+-- each continent and on the map are read once, before any change, so one
+-- start's changes never alter another start's tiers. An added tile has no
+-- other start within LUXURY_RADIUS and a removed one neither, so no start's
+-- changes reach another start's count. Every change is appended to changes as
+-- { PlayerID, PlotIndex, ResourceIndex, Action } (1 added, 2 removed).
+local function BalanceLuxuries(starts, reservedStartPlots, ownerStarts, seed, changes)
+  local luxuries = {};
+  local luxuryByIndex = {};
+  for row in GameInfo.Resources() do
+    if row.ResourceClassType == "RESOURCECLASS_LUXURY" then
+      luxuries[#luxuries + 1] = { Type = row.ResourceType, Index = row.Index, Hash = row.Hash };
+    end
+  end
+  table.sort(luxuries, function(left, right)
+    return left.Index < right.Index;
+  end);
+  for luxuryNumber = 1, #luxuries do
+    luxuryByIndex[luxuries[luxuryNumber].Index] = luxuries[luxuryNumber];
+  end
+
+  local onMap = {};
+  local onContinent = {};
+  for plotIndex = 0, Map.GetPlotCount() - 1 do
+    local plot = Map.GetPlotByIndex(plotIndex);
+    if plot ~= nil and plot:GetResourceCount() > 0 then
+      local resourceIndex = plot:GetResourceType();
+      if luxuryByIndex[resourceIndex] ~= nil then
+        onMap[resourceIndex] = true;
+        local continent = plot:GetContinentType();
+        if continent ~= nil and continent >= 0 then
+          if onContinent[continent] == nil then
+            onContinent[continent] = {};
+          end
+          onContinent[continent][resourceIndex] = true;
+        end
+      end
+    end
+  end
+
+  local land = LandStartsByScore(starts, LoadBonusYields());
+  for landNumber = 1, #land do
+    land[landNumber].LocalTypes = LocalLuxuryTypes(land[landNumber].Record, luxuryByIndex);
+  end
+  local addedTotal = 0;
+  local removedTotal = 0;
+  local fewestTypes = nil;
+  local mostTypes = nil;
+
+  for landNumber = 1, #land do
+    local startRecord = land[landNumber].Record;
+    local playerID = startRecord.PlayerID;
+    local continent = startRecord.Plot:GetContinentType();
+    local continentTypes = nil;
+    if continent ~= nil and continent >= 0 then
+      continentTypes = onContinent[continent];
+    end
+    local before = LuxuryState(startRecord, luxuryByIndex);
+    local state = before;
+    local addedFields = {};
+    local removedFields = {};
+
+    -- Floor.
+    local failedPairs = {};
+    while state.Types < LUXURY_MIN_TYPES do
+      local candidates = LuxuryCandidateTypes(state, luxuries, land[landNumber].LocalTypes, continentTypes, onMap);
+      local pair = FindLuxuryPair(startRecord, candidates, reservedStartPlots, ownerStarts, seed, failedPairs);
+      if pair == nil then
+        addedFields[#addedFields + 1] = "none";
+        break;
+      end
+      ResourceBuilder.SetResourceType(pair.Plot, pair.Luxury.Hash, 1);
+      local placedResourceIndex = pair.Plot:GetResourceType();
+      if placedResourceIndex ~= pair.Luxury.Index then
+        failedPairs[tostring(pair.PlotIndex) .. ":" .. tostring(pair.Luxury.Index)] = true;
+        print(
+          "RBS_LUX_FAILED player=" .. tostring(playerID)
+          .. " start=" .. tostring(startRecord.PlotIndex)
+          .. " action=add"
+          .. " resource=" .. pair.Luxury.Type
+          .. " plot=" .. tostring(pair.PlotIndex)
+          .. " expected_index=" .. tostring(pair.Luxury.Index)
+          .. " actual_index=" .. tostring(placedResourceIndex)
+        );
+      else
+        addedTotal = addedTotal + 1;
+        changes[#changes + 1] = {
+          PlayerID = playerID, PlotIndex = pair.PlotIndex, ResourceIndex = pair.Luxury.Index, Action = 1
+        };
+        addedFields[#addedFields + 1] = pair.Luxury.Type .. "@" .. tostring(pair.PlotIndex)
+          .. ":" .. LUXURY_TIER_NAMES[pair.Tier];
+      end
+      state = LuxuryState(startRecord, luxuryByIndex);
+    end
+
+    -- Cap.
+    local failedRemovals = {};
+    while #state.Tiles > LUXURY_MAX_TILES do
+      local removal = FindLuxuryRemoval(startRecord, state, reservedStartPlots, ownerStarts, seed, failedRemovals);
+      if removal == nil then
+        break;
+      end
+      ResourceBuilder.SetResourceType(removal.Plot, -1);
+      local leftResourceIndex = removal.Plot:GetResourceType();
+      local typeName = luxuryByIndex[removal.ResourceIndex].Type;
+      if leftResourceIndex ~= -1 then
+        failedRemovals[removal.PlotIndex] = true;
+        print(
+          "RBS_LUX_FAILED player=" .. tostring(playerID)
+          .. " start=" .. tostring(startRecord.PlotIndex)
+          .. " action=remove"
+          .. " resource=" .. typeName
+          .. " plot=" .. tostring(removal.PlotIndex)
+          .. " expected_index=-1"
+          .. " actual_index=" .. tostring(leftResourceIndex)
+        );
+      else
+        removedTotal = removedTotal + 1;
+        changes[#changes + 1] = {
+          PlayerID = playerID, PlotIndex = removal.PlotIndex, ResourceIndex = removal.ResourceIndex, Action = 2
+        };
+        removedFields[#removedFields + 1] = typeName .. "@" .. tostring(removal.PlotIndex);
+      end
+      state = LuxuryState(startRecord, luxuryByIndex);
+    end
+
+    if fewestTypes == nil or state.Types < fewestTypes then
+      fewestTypes = state.Types;
+    end
+    if mostTypes == nil or state.Types > mostTypes then
+      mostTypes = state.Types;
+    end
+    print(
+      "RBS_LUX player=" .. tostring(playerID)
+      .. " start=" .. tostring(startRecord.PlotIndex)
+      .. " types3_before=" .. tostring(before.Types)
+      .. " count3_before=" .. tostring(#before.Tiles)
+      .. " added=" .. (#addedFields > 0 and table.concat(addedFields, ",") or "-")
+      .. " removed=" .. (#removedFields > 0 and table.concat(removedFields, ",") or "-")
+      .. " types3_after=" .. tostring(state.Types)
+      .. " count3_after=" .. tostring(#state.Tiles)
+    );
+  end
+
+  print(
+    "RBS_LUX_END starts=" .. tostring(#land)
+    .. " added=" .. tostring(addedTotal)
+    .. " removed=" .. tostring(removedTotal)
+    .. " types3_min=" .. tostring(fewestTypes or 0)
+    .. " types3_max=" .. tostring(mostTypes or 0)
+  );
+end
+
+-- Verbose only: the luxuries within LUXURY_LOG_NEAR and MAX_DISTANCE of
+-- each land start on the final map, and the spread over all land starts.
+local LUXURY_LOG_NEAR = 3;
+
+local function LogLuxuries(starts)
+  local isLuxury = {};
+  for row in GameInfo.Resources() do
+    if row.ResourceClassType == "RESOURCECLASS_LUXURY" then
+      isLuxury[row.Index] = row.ResourceType;
+    end
+  end
+
+  local fewest = nil;
+  local most = nil;
+  local total = 0;
+  local counted = 0;
+  for startNumber = 1, #starts do
+    local startRecord = starts[startNumber];
+    if not startRecord.Plot:IsWater() then
+      local near = 0;
+      local within = 0;
+      local seenTypes = {};
+      local typeCount = 0;
+      local fields = {};
+      local nearby = startRecord.Nearby;
+      for n = 1, #nearby do
+        local entry = nearby[n];
+        local plot = entry.Plot;
+        if plot:GetResourceCount() > 0 then
+          local typeName = isLuxury[plot:GetResourceType()];
+          if typeName ~= nil then
+            within = within + 1;
+            if entry.Distance <= LUXURY_LOG_NEAR then
+              near = near + 1;
+            end
+            if seenTypes[typeName] ~= true then
+              seenTypes[typeName] = true;
+              typeCount = typeCount + 1;
+            end
+            fields[#fields + 1] = typeName .. "@" .. tostring(entry.Distance);
+          end
+        end
+      end
+      print(
+        "RBS_LUXURY player=" .. tostring(startRecord.PlayerID)
+        .. " start=" .. tostring(startRecord.PlotIndex)
+        .. " within" .. tostring(LUXURY_LOG_NEAR) .. "=" .. tostring(near)
+        .. " within" .. tostring(MAX_DISTANCE) .. "=" .. tostring(within)
+        .. " types=" .. tostring(typeCount)
+        .. " list=" .. (#fields > 0 and table.concat(fields, ",") or "-")
+      );
+      if fewest == nil or near < fewest then
+        fewest = near;
+      end
+      if most == nil or near > most then
+        most = near;
+      end
+      total = total + near;
+      counted = counted + 1;
+    end
+  end
+  print(
+    "RBS_LUXURY_END starts=" .. tostring(counted)
+    .. " within" .. tostring(LUXURY_LOG_NEAR) .. "_min=" .. tostring(fewest or 0)
+    .. " within" .. tostring(LUXURY_LOG_NEAR) .. "_max=" .. tostring(most or 0)
+    .. " within" .. tostring(LUXURY_LOG_NEAR) .. "_total=" .. tostring(total)
+  );
+end
+
+local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts, luxuryChanges, bonusPlacements)
   local checksum = 17;
 
   for startNumber = 1, #starts do
@@ -684,6 +1423,36 @@ local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ow
   if RoseBetterStarts.LargerPangaea == true then
     checksum = AddChecksum(checksum, 1);
   end
+  -- Change order, which the luxury pass fixes.
+  local luxuryField = "";
+  if luxuryChanges ~= nil then
+    local addedCount = 0;
+    local removedCount = 0;
+    for changeNumber = 1, #luxuryChanges do
+      local change = luxuryChanges[changeNumber];
+      checksum = AddChecksum(checksum, change.PlayerID + 1);
+      checksum = AddChecksum(checksum, change.PlotIndex + 1);
+      checksum = AddChecksum(checksum, change.ResourceIndex + 1);
+      checksum = AddChecksum(checksum, change.Action);
+      if change.Action == 1 then
+        addedCount = addedCount + 1;
+      else
+        removedCount = removedCount + 1;
+      end
+    end
+    luxuryField = " lux=" .. tostring(addedCount) .. "/" .. tostring(removedCount);
+  end
+  -- Placement order, which the bonus pass fixes.
+  local bonusField = "";
+  if bonusPlacements ~= nil then
+    for placementNumber = 1, #bonusPlacements do
+      local placement = bonusPlacements[placementNumber];
+      checksum = AddChecksum(checksum, placement.PlayerID + 1);
+      checksum = AddChecksum(checksum, placement.PlotIndex + 1);
+      checksum = AddChecksum(checksum, placement.ResourceIndex + 1);
+    end
+    bonusField = " bonus=" .. tostring(#bonusPlacements);
+  end
 
   print(
     "RBS_FINGERPRINT version=" .. tostring(VERSION)
@@ -702,6 +1471,8 @@ local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ow
     .. " regions_mode=" .. tostring(RoseBetterStarts.RegionsMode or "engine")
     .. " regions=" .. tostring(RoseBetterStarts.RegionsChecksum or 0)
     .. " larger=" .. tostring(RoseBetterStarts.LargerPangaea == true and 1 or 0)
+    .. luxuryField
+    .. bonusField
     .. " checksum=" .. tostring(checksum)
   );
 end
@@ -765,7 +1536,36 @@ function RoseBetterStarts.NormalizeMajorStrategics()
     end
   end
 
-  PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts);
+  -- The luxury balance, then the bonus evening, over the same starts once
+  -- every top-up is in place. An error inside either is logged and map
+  -- generation goes on with the changes made so far, which the fingerprint
+  -- still carries.
+  local luxuryChanges = nil;
+  if LUXURY_BALANCE then
+    luxuryChanges = {};
+    local okLuxury, luxuryError = pcall(BalanceLuxuries, starts, reservedStartPlots, ownerStarts, seed, luxuryChanges);
+    if not okLuxury then
+      print("RBS_LUX_ERROR changes=" .. tostring(#luxuryChanges) .. " error=" .. tostring(luxuryError));
+    end
+  end
+
+  local bonusPlacements = nil;
+  if BONUS_EVENING then
+    bonusPlacements = {};
+    local okBonus, bonusError = pcall(EvenBonusResources, starts, reservedStartPlots, ownerStarts, seed, bonusPlacements);
+    if not okBonus then
+      print("RBS_BONUS_ERROR added=" .. tostring(#bonusPlacements) .. " error=" .. tostring(bonusError));
+    end
+  end
+
+  if RBS_VERBOSE_LOGS then
+    local okLog, logError = pcall(LogLuxuries, starts);
+    if not okLog then
+      print("RBS_LUXURY_ERROR error=" .. tostring(logError));
+    end
+  end
+
+  PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts, luxuryChanges, bonusPlacements);
 end
 
 function RoseBetterStarts.Install(baseMapFile)
