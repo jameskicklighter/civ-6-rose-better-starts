@@ -146,6 +146,12 @@ local TERRAIN_SWAPS = {
 -- Chop removal order: marsh first, woods last; any other chop feature after.
 local CHOP_REMOVAL_RANKS = { FEATURE_MARSH = 0, FEATURE_JUNGLE = 1, FEATURE_FOREST = 2 };
 -- Codes folded into the fingerprint, one per kind of change.
+-- Rainforest sits on plains, as the game's feature generator leaves it: a
+-- grassland plot that takes rainforest becomes plains (hills stay hills).
+-- Grassland and plains score the same (two food, or one food and one
+-- production), so the swap never changes a start's score.
+local JUNGLE_TERRAINS = { TERRAIN_GRASS = "TERRAIN_PLAINS", TERRAIN_GRASS_HILLS = "TERRAIN_PLAINS_HILLS" };
+
 local TERRAFORM_KIND_CODES = {
   chop_add = 1, chop_remove = 2, yield_feature = 3, terrain = 4, trim_resource = 5, trim_feature = 6
 };
@@ -1413,7 +1419,7 @@ end
 -- yields per resource index, for the trim's food and production guard.
 local function LoadTerraformData()
   local data = {
-    Chop = nil, ChopRank = {}, Forest = nil, Jungle = nil, ValidTerrains = nil, SwapTo = {},
+    Chop = nil, ChopRank = {}, Forest = nil, Jungle = nil, JungleTerrain = {}, ValidTerrains = nil, SwapTo = {},
     TerrainName = {}, FeatureName = {}, ResourceName = {}, Bonus = {}, Food = {}, Production = {}
   };
   for row in GameInfo.Terrains() do
@@ -1435,6 +1441,13 @@ local function LoadTerraformData()
   local jungle = GameInfo.Features["FEATURE_JUNGLE"];
   if jungle ~= nil then
     data.Jungle = jungle.Index;
+  end
+  for grassType, plainsType in pairs(JUNGLE_TERRAINS) do
+    local grass = GameInfo.Terrains[grassType];
+    local plains = GameInfo.Terrains[plainsType];
+    if grass ~= nil and plains ~= nil then
+      data.JungleTerrain[grass.Index] = plains.Index;
+    end
   end
   if GameInfo.Feature_Removes ~= nil then
     data.Chop = {};
@@ -1620,20 +1633,39 @@ local function OpenTerraformPlot(entry, startRecord, reservedStartPlots, ownerSt
     and IsCloserThanOthers(entry.PlotIndex, math.max(entry.Distance, TERRAFORM_ISOLATION), startRecord.PlotIndex, ownerStarts);
 end
 
--- The woods or rainforest a plot without a feature may take: rainforest
--- when a neighbour had rainforest and the plot can have it, else woods when
--- it can have them, else nil. Only chop features count.
-local function ChopFeatureFor(state, data, plot)
+-- Whether rainforest may go on a plot, and the terrain it then needs (nil
+-- for none): grassland becomes plains (JUNGLE_TERRAINS), but not where the
+-- civilization's bias uses that grassland.
+local function JungleTerrainFor(data, plot, protection)
+  local terrain = plot:GetTerrainType();
+  local to = data.JungleTerrain[terrain];
+  if to == nil then
+    return true, nil;
+  end
+  if protection.Terrains[terrain] == true then
+    return false, nil;
+  end
+  return true, to;
+end
+
+-- The woods or rainforest a plot without a feature may take, and the
+-- terrain rainforest needs there (JungleTerrainFor): rainforest when a
+-- neighbour had rainforest and the plot can have it, else woods when it can
+-- have them, else nil. Only chop features count.
+local function ChopFeatureFor(state, data, plot, protection)
   if data.Jungle ~= nil and data.Chop[data.Jungle] == true
     and NextToOriginalFeature(state, plot, data.Jungle)
     and TerrainBuilder.CanHaveFeature(plot, data.Jungle) then
-    return data.Jungle;
+    local allowed, terrain = JungleTerrainFor(data, plot, protection);
+    if allowed then
+      return data.Jungle, terrain;
+    end
   end
   if data.Forest ~= nil and data.Chop[data.Forest] == true
     and TerrainBuilder.CanHaveFeature(plot, data.Forest) then
-    return data.Forest;
+    return data.Forest, nil;
   end
-  return nil;
+  return nil, nil;
 end
 
 -- Sets a plot's feature (-1 removes it) and reads it back; true when it
@@ -1672,6 +1704,20 @@ local function ChangeTerrain(state, plot, terrainIndex)
   return false;
 end
 
+-- Adds a feature to a plot without one and, when given, sets the terrain it
+-- needs; true when both took. A refused terrain removes the feature again,
+-- so the plot is left as it was where the game allows.
+local function AddFeature(state, plot, featureIndex, terrainIndex)
+  if not ChangeFeature(state, plot, featureIndex) then
+    return false;
+  end
+  if terrainIndex == nil or ChangeTerrain(state, plot, terrainIndex) then
+    return true;
+  end
+  TerrainBuilder.SetFeatureType(plot, -1);
+  return false;
+end
+
 -- Failed changes are kept per plot and per layer (feature, terrain,
 -- resource), so a plot the game refused once is not tried again.
 local TERRAFORM_LAYERS = {
@@ -1685,10 +1731,19 @@ end
 
 -- Logs a change and appends it to state.Changes as { Kind, PlotIndex,
 -- NewIndex } (the kind's code and the new type index, -1 for a removal).
-local function RecordTerraform(state, startRecord, kind, pick, fromName, toName, gain, newIndex)
+-- Rainforest that turned grassland into plains also appends that terrain
+-- change (the terrain kind's code) and logs terrain=from>to.
+local function RecordTerraform(state, startRecord, kind, pick, fromName, toName, gain, newIndex, terrainNames)
   state.Changes[#state.Changes + 1] = {
     Kind = TERRAFORM_KIND_CODES[kind], PlotIndex = pick.PlotIndex, NewIndex = newIndex
   };
+  local terrainField = "";
+  if pick.Terrain ~= nil then
+    state.Changes[#state.Changes + 1] = {
+      Kind = TERRAFORM_KIND_CODES.terrain, PlotIndex = pick.PlotIndex, NewIndex = pick.Terrain
+    };
+    terrainField = " terrain=" .. TypeName(terrainNames, pick.TerrainFrom) .. ">" .. TypeName(terrainNames, pick.Terrain);
+  end
   print(
     "RBS_TERRAFORM player=" .. tostring(startRecord.PlayerID)
     .. " start=" .. tostring(startRecord.PlotIndex)
@@ -1698,6 +1753,7 @@ local function RecordTerraform(state, startRecord, kind, pick, fromName, toName,
     .. " from=" .. fromName
     .. " to=" .. toName
     .. " gain=" .. tostring(gain)
+    .. terrainField
   );
 end
 
@@ -1728,7 +1784,7 @@ local function FindChopAddition(state, data, startRecord, reservedStartPlots, ow
       and not TerraformRefused(state, "chop_add", entry.PlotIndex)
       and entry.Plot:GetFeatureType() < 0
       and OpenTerraformPlot(entry, startRecord, reservedStartPlots, ownerStarts) then
-      local featureIndex = ChopFeatureFor(state, data, entry.Plot);
+      local featureIndex, terrainIndex = ChopFeatureFor(state, data, entry.Plot, BiasProtection(startRecord));
       if featureIndex ~= nil then
         local key = GetTieBreakKey(seed, startRecord.PlotIndex, CHOP_ADD_KEY_OFFSET + featureIndex, entry.PlotIndex);
         local better = best == nil
@@ -1736,7 +1792,10 @@ local function FindChopAddition(state, data, startRecord, reservedStartPlots, ow
           or key < best.Key
           or (key == best.Key and entry.PlotIndex < best.PlotIndex);
         if better then
-          best = { Plot = entry.Plot, PlotIndex = entry.PlotIndex, Distance = distance, Feature = featureIndex, Key = key };
+          best = {
+            Plot = entry.Plot, PlotIndex = entry.PlotIndex, Distance = distance, Feature = featureIndex, Key = key,
+            Terrain = terrainIndex, TerrainFrom = entry.Plot:GetTerrainType()
+          };
         end
       end
     end
@@ -1832,9 +1891,10 @@ local function BalanceChops(state, starts, reservedStartPlots, ownerStarts, seed
       if pick == nil then
         break;
       end
-      if ChangeFeature(state, pick.Plot, pick.Feature) then
+      if AddFeature(state, pick.Plot, pick.Feature, pick.Terrain) then
         added = added + 1;
-        RecordTerraform(state, startRecord, "chop_add", pick, "-", TypeName(data.FeatureName, pick.Feature), 1, pick.Feature);
+        RecordTerraform(state, startRecord, "chop_add", pick, "-", TypeName(data.FeatureName, pick.Feature), 1, pick.Feature,
+          data.TerrainName);
       else
         RecordTerraformFailure(state, startRecord, "chop_add", pick,
           TypeName(data.FeatureName, pick.Feature), TypeName(data.FeatureName, pick.Plot:GetFeatureType()));
@@ -1952,9 +2012,19 @@ local function FindYieldFeature(state, data, yields, startRecord, reservedStartP
       and not TerraformRefused(state, "yield_feature", entry.PlotIndex)
       and entry.Plot:GetFeatureType() < 0
       and OpenTerraformPlot(entry, startRecord, reservedStartPlots, ownerStarts) then
+      local plotTerrain = entry.Plot:GetTerrainType();
       for optionNumber = 1, #options do
         local featureIndex = options[optionNumber];
+        local allowed, terrainIndex = true, nil;
+        if featureIndex == data.Jungle then
+          allowed, terrainIndex = JungleTerrainFor(data, entry.Plot, BiasProtection(startRecord));
+        end
+        -- CIV_SCORE_BONUSES never name grassland or plains, so the terrain
+        -- tables alone give the swap's score change.
         local gain = weight * (yields.Feature[featureIndex] or 0);
+        if terrainIndex ~= nil then
+          gain = gain + weight * ((yields.Terrain[terrainIndex] or 0) - (yields.Terrain[plotTerrain] or 0));
+        end
         local chopAfter = chopCount + ((data.Chop[featureIndex] == true) and 1 or 0);
         if gain > 0 and chopAfter <= startRecord.ChopHigh and (best == nil or gain >= best.Gain) then
           local key = GetTieBreakKey(seed, startRecord.PlotIndex, YIELD_FEATURE_KEY_OFFSET + featureIndex, entry.PlotIndex);
@@ -1963,12 +2033,12 @@ local function FindYieldFeature(state, data, yields, startRecord, reservedStartP
             or key < best.Key
             or (key == best.Key and entry.PlotIndex < best.PlotIndex)
             or (key == best.Key and entry.PlotIndex == best.PlotIndex and featureIndex < best.Feature);
-          if better
+          if better and allowed
             and (featureIndex ~= data.Jungle or NextToOriginalFeature(state, entry.Plot, data.Jungle))
             and TerrainBuilder.CanHaveFeature(entry.Plot, featureIndex) then
             best = {
               Plot = entry.Plot, PlotIndex = entry.PlotIndex, Distance = distance, Feature = featureIndex,
-              Gain = gain, Key = key
+              Gain = gain, Key = key, Terrain = terrainIndex, TerrainFrom = plotTerrain
             };
           end
         end
@@ -2193,10 +2263,10 @@ local function EvenBonusToMedian(state, starts, reservedStartPlots, ownerStarts,
           pick = FindYieldFeature(state, data, yields, startRecord, reservedStartPlots, ownerStarts, seed);
         end
         if pick ~= nil then
-          if ChangeFeature(state, pick.Plot, pick.Feature) then
+          if AddFeature(state, pick.Plot, pick.Feature, pick.Terrain) then
             features = features + 1;
             RecordTerraform(state, startRecord, "yield_feature", pick, "-",
-              TypeName(data.FeatureName, pick.Feature), pick.Gain, pick.Feature);
+              TypeName(data.FeatureName, pick.Feature), pick.Gain, pick.Feature, data.TerrainName);
           else
             RecordTerraformFailure(state, startRecord, "yield_feature", pick,
               TypeName(data.FeatureName, pick.Feature), TypeName(data.FeatureName, pick.Plot:GetFeatureType()));

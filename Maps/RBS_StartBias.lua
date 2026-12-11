@@ -4033,10 +4033,7 @@ local function PlaceLegendary(start, resources, starts, reserved, seed, offset)
   return nil;
 end
 
-local function RoseAddResourcesLegendary(self)
-  if not LEGENDARY_FIX then
-    return BaseAddResourcesLegendary(self);
-  end
+local function LegendaryAdditions(self)
   local startIndex = 1;
   local startEra = GameInfo.Eras[GameConfiguration.GetStartEra()];
   if startEra ~= nil then
@@ -4118,6 +4115,23 @@ local function RoseAddResourcesLegendary(self)
   RoseBetterStarts.LegendaryChecksum = checksum;
   RoseBetterStarts.LegendaryAdded = added;
   RoseBetterStarts.LegendaryLuxuryAllowance = luxuriesByStart;
+end
+
+-- An error inside the Legendary step is logged and map generation goes on
+-- with what was placed so far (the stock step does not run on top, since it
+-- would add its own copies). The fingerprint then reads legendary=-1, and
+-- the luxury cap allows no extra luxuries.
+local function RoseAddResourcesLegendary(self)
+  if not LEGENDARY_FIX then
+    return BaseAddResourcesLegendary(self);
+  end
+  local ok, problem = pcall(LegendaryAdditions, self);
+  if not ok then
+    print("RBS_LEGENDARY_ERROR error=" .. tostring(problem));
+    RoseBetterStarts.LegendaryChecksum = -1;
+    RoseBetterStarts.LegendaryAdded = -1;
+    RoseBetterStarts.LegendaryLuxuryAllowance = {};
+  end
 end
 
 function RoseBetterStarts.InstallStartBias()
