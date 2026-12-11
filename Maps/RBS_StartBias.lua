@@ -156,23 +156,36 @@
 --     so the closest pair is pushed apart before the rest is evened out).
 --     The target is SPREAD_TARGET_PERCENT of the ideal spacing for the
 --     passable land per major (at least the stock buffer plus one), so a
---     civilization already that far from every neighbour gains nothing by
---     moving and the pass does not push starts to the map's edges to widen
---     gaps that are already wide. A plot qualifies only if the civilization could have
+--     civilization already that far from every neighbour gains nothing
+--     from this list by moving. When that list stays the same, a move may
+--     still lower crowding (SPREAD_CROWDING): each start's crowding is the
+--     sum, over every other major closer than the room (the ideal spacing,
+--     rounded), of how much closer. Such a move must lower the crowding of
+--     a start that has the largest crowding; the crowding of every start,
+--     sorted from the largest, must shrink (compared from the largest
+--     first); and it is made only while the largest crowding is at least
+--     SPREAD_CROWDING_MIN_PERCENT of the room. So a start with neighbours
+--     on every side is relieved, though its nearest neighbour is above the
+--     target, while starts with only a little crowding stay where they
+--     are rather than drifting toward the map's edges. A move never
+--     lowers the capped list. A plot qualifies only if the civilization could have
 --     picked it (the stock checks, with its own desert and edge
 --     exceptions), it keeps the stock distance from every other major, and,
 --     against the plot the civilization held before the pass, its ring
 --     fertility (with its tile bonus) is at most SPREAD_FERTILITY_DROP
---     lower, it meets at least as many enforced tiers and scores at least
+--     lower (SPREAD_CROWDING_FERTILITY_DROP for a move that only lowers
+--     crowding), it meets at least as many enforced tiers and scores at least
 --     as high a preference; and the plot holds no resource or only a
 --     bonus resource (the final top-up removes it). Civilizations take
 --     one move at a time: each step finds every civilization's best
 --     qualifying plot and makes the single best move of them all (the
---     largest capped list, then the plot nearest the one the civilization
+--     largest capped list, then the smallest crowding, then the plot
+--     nearest the one the civilization
 --     held before the pass, then more fertile, then lower plot index, then
---     plan order), so of two crowded neighbours the one with the shorter
---     fix moves; at most SPREAD_MAX_ROUNDS times as many steps as there
---     are civilizations that may move, ending when no move grows the list. A
+--     plan order), so of two neighbours closer than the target the one
+--     with the shorter fix moves; at most SPREAD_MAX_ROUNDS times as many steps as there
+--     are civilizations that may move, ending when no qualifying move is
+--     left. A
 --     start on a stock fallback plot, or handed out as a leftover, stays
 --     where it is. City-states are placed afterwards and see the moved
 --     starts.
@@ -233,7 +246,7 @@
 
 RoseBetterStarts = RoseBetterStarts or {};
 
-local BIAS_VERSION = 10;
+local BIAS_VERSION = 12;
 local ENFORCE_START_BIASES = true;
 -- The spreading pass after the re-matching (see the header); false leaves
 -- every start where the picks and the re-matching put it.
@@ -241,14 +254,29 @@ local SPREAD_STARTS = true;
 -- Spreading: the most a moved civilization's ring fertility (with its tile
 -- bonus, in the engine's units) may drop below the plot it held before the
 -- pass, and the step limit: at most SPREAD_MAX_ROUNDS times as many moves as
--- there are civilizations that may move.
-local SPREAD_FERTILITY_DROP = 15;
+-- there are civilizations that may move. The drop allows a less fertile plot
+-- because the normalizer evens the yields around every final start after
+-- this pass; it does not even the land beyond them, so the drop stays capped,
+-- and a move that only lowers crowding (SPREAD_CROWDING) may drop at most
+-- SPREAD_CROWDING_FERTILITY_DROP: relieving a little crowding is not worth
+-- poorer land for the civilization's later cities.
+local SPREAD_FERTILITY_DROP = 30;
+local SPREAD_CROWDING_FERTILITY_DROP = 15;
 local SPREAD_MAX_ROUNDS = 8;
 -- Spreading: the target spacing, as a percentage of the ideal spacing (the
 -- distance between neighbouring centres when every major's share of the
 -- passable land is a perfect hexagon). Distances at or above the target count
--- as the target, so only civilizations closer than it to a neighbour move.
+-- as the target, so only civilizations closer than it to a neighbour gain
+-- from that list (crowding moves are separate, see SPREAD_CROWDING).
 local SPREAD_TARGET_PERCENT = 75;
+-- Spreading: when the capped list stays the same, a move may lower crowding
+-- (see the header); false leaves only the capped list. The room is
+-- SPREAD_ROOM_PERCENT of the ideal spacing, rounded to the nearest tile, and
+-- such a move is made only while the largest crowding is at least
+-- SPREAD_CROWDING_MIN_PERCENT of the room.
+local SPREAD_CROWDING = true;
+local SPREAD_ROOM_PERCENT = 100;
+local SPREAD_CROWDING_MIN_PERCENT = 25;
 -- The food and production top-up at each final start (see the header);
 -- false applies the stock top-up at each pick instead.
 local FINAL_TOP_UP = true;
@@ -2657,6 +2685,41 @@ local function SpreadTarget(majorCount, limit)
   return target, land;
 end
 
+-- The crowding room (see SPREAD_ROOM_PERCENT): the ideal spacing for land
+-- passable plots per major, scaled and rounded to the nearest whole tile,
+-- the largest s with (s - 1/2)^2 <= (4a - 1) / 3 * percent^2 / 100^2, in
+-- integers: 30000 * majors * (2s - 1)^2 <= 4 * (4 * land - majors) *
+-- percent^2. Never below the target. 0 with SPREAD_CROWDING off.
+local function SpreadRoom(majorCount, land, target)
+  if not SPREAD_CROWDING or majorCount <= 0 then
+    return 0;
+  end
+  local rhs = 4 * (4 * land - majorCount) * SPREAD_ROOM_PERCENT * SPREAD_ROOM_PERCENT;
+  local s = 0;
+  while 30000 * majorCount * (2 * s + 1) * (2 * s + 1) <= rhs do
+    s = s + 1;
+  end
+  if s < target then
+    s = target;
+  end
+  return s;
+end
+
+-- True when the crowding list left (sorted from the largest) is smaller than
+-- right (same length), compared from the first element.
+local function CrowdingLess(left, right)
+  for n = 1, #left do
+    if left[n] ~= right[n] then
+      return left[n] < right[n];
+    end
+  end
+  return false;
+end
+
+local function SortDescending(a, b)
+  return a > b;
+end
+
 -- The spreading pass over the final plots. finalPlot (listIndex -> plot) is
 -- updated in place, and so are the stock lists of placed starts
 -- (majorStartPlots, majorCopy) that the city-state buffers, the leftover
@@ -2753,6 +2816,7 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
           mover.OrigNearWonder = (current.NearWonder == true);
           mover.Fertility = FertilityOf(mover.Profile, current);
           mover.FloorFertility = mover.Fertility - SPREAD_FERTILITY_DROP;
+          mover.CrowdingFloorFertility = mover.Fertility - SPREAD_CROWDING_FERTILITY_DROP;
           movers[#movers + 1] = mover;
         end
       end
@@ -2791,17 +2855,44 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
   end
 
   local target, land = SpreadTarget(count, limit);
+  local room = SpreadRoom(count, land, target);
+  -- A slot's crowding (see the header; skip as above), and every slot's,
+  -- sorted from the largest.
+  local function CrowdingOf(a, skip)
+    local crowding = 0;
+    for b = 1, count do
+      if b ~= a and b ~= skip and dist[a][b] < room then
+        crowding = crowding + room - dist[a][b];
+      end
+    end
+    return crowding;
+  end
+  local function CrowdingList()
+    local list = {};
+    for a = 1, count do
+      list[a] = CrowdingOf(a, nil);
+    end
+    table.sort(list, SortDescending);
+    return list;
+  end
   local before = NearestList();
   local current = before;
   local currentCapped = SpreadCapped(current, target);
+  local crowdingBefore = CrowdingList();
+  local currentCrowding = crowdingBefore;
   local moves = 0;
   local rounds = 0;
-  -- Options ordered by the capped list, then the shortest move from the plot
-  -- held before the pass, then fertility, then the lower plot index.
+  -- Options ordered by the capped list, then the crowding, then the shortest
+  -- move from the plot held before the pass, then fertility, then the lower
+  -- plot index.
   local function SpreadOptionGreater(left, right)
     if SpreadGreater(left.Capped, right.Capped) then
       return true;
     elseif SpreadGreater(right.Capped, left.Capped) then
+      return false;
+    elseif CrowdingLess(left.Crowding, right.Crowding) then
+      return true;
+    elseif CrowdingLess(right.Crowding, left.Crowding) then
       return false;
     elseif left.Shift ~= right.Shift then
       return left.Shift < right.Shift;
@@ -2812,17 +2903,26 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
   end
 
   -- A mover's best usable option against the current starts, with whether
-  -- its enforced tiers are all met there; nil when no move grows the list.
+  -- its enforced tiers are all met there; nil when no move grows the list
+  -- or, keeping it, lowers the crowding.
   local function BestSpreadOption(mover)
     local a = mover.Slot;
-    -- Every other slot's nearest neighbour without this one, so a
-    -- candidate's list costs one distance per slot.
+    -- Every other slot's nearest neighbour and crowding without this one, so
+    -- a candidate's lists cost one distance per slot.
     local without = {};
+    local crowdingWithout = {};
+    local crowdingNow = {};
     for b = 1, count do
+      crowdingNow[b] = CrowdingOf(b, nil);
       if b ~= a then
         without[b] = NearestOf(b, a);
+        crowdingWithout[b] = CrowdingOf(b, a);
       end
     end
+    -- Crowding-only moves: only while the largest crowding is high enough,
+    -- and only those lowering a start that has it.
+    local largest = currentCrowding[1] or 0;
+    local crowdingOpen = largest > 0 and largest * 100 >= room * SPREAD_CROWDING_MIN_PERCENT;
     local options = {};
     local candidates = mover.Candidates;
     for c = 1, #candidates do
@@ -2832,7 +2932,10 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
         local fertility = FertilityOf(mover.Profile, candidate);
         if fertility >= mover.FloorFertility then
           local list = {};
+          local crowding = {};
           local own = SPREAD_FAR;
+          local ownCrowding = 0;
+          local relieves = false;
           local spaced = true;
           for b = 1, count do
             if b ~= a then
@@ -2849,17 +2952,36 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
                 nearest = d;
               end
               list[#list + 1] = nearest;
+              local pressure = 0;
+              if d < room then
+                pressure = room - d;
+              end
+              ownCrowding = ownCrowding + pressure;
+              crowding[#crowding + 1] = crowdingWithout[b] + pressure;
+              if crowdingNow[b] == largest and crowdingWithout[b] + pressure < largest then
+                relieves = true;
+              end
             end
           end
           if spaced then
             list[#list + 1] = own;
             table.sort(list);
+            if crowdingNow[a] == largest and ownCrowding < largest then
+              relieves = true;
+            end
+            crowding[#crowding + 1] = ownCrowding;
+            table.sort(crowding, SortDescending);
             local capped = SpreadCapped(list, target);
-            if SpreadGreater(capped, currentCapped) then
+            if SpreadGreater(capped, currentCapped)
+              or (crowdingOpen and relieves and fertility >= mover.CrowdingFloorFertility
+                and not SpreadGreater(currentCapped, capped)
+                and CrowdingLess(crowding, currentCrowding)) then
               options[#options + 1] = {
                 Candidate = candidate,
                 List = list,
                 Capped = capped,
+                Crowding = crowding,
+                OwnCrowding = ownCrowding,
                 Fertility = fertility,
                 Own = own,
                 Shift = Map.GetPlotDistance(candidate.PlotIndex, mover.OrigPlotIndex)
@@ -2921,6 +3043,7 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
       local fromPlot = slots[a].Plot;
       local fromIndex = slots[a].PlotIndex;
       local nearestBefore = NearestOf(a, nil);
+      local crowdingOwnBefore = CrowdingOf(a, nil);
       local fertilityBefore = mover.Fertility;
       slots[a].Plot = plot;
       slots[a].PlotIndex = plot:GetIndex();
@@ -2933,6 +3056,7 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
       end
       current = NearestList();
       currentCapped = SpreadCapped(current, target);
+      currentCrowding = CrowdingList();
       mover.Fertility = option.Fertility;
       finalPlot[entry.ListIndex] = plot;
       entry.FinalPlot = plot;
@@ -2963,6 +3087,8 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
         .. " fertility_after=" .. tostring(option.Fertility)
         .. " satisfied=" .. YesNo(entry.Satisfied)
         .. " round=" .. tostring(step)
+        .. " crowding_before=" .. tostring(crowdingOwnBefore)
+        .. " crowding_after=" .. tostring(CrowdingOf(a, nil))
       );
     end
   end
@@ -2973,6 +3099,10 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
   for n = 1, #current do
     parts[n] = tostring(current[n]);
   end
+  local crowdingParts = {};
+  for n = 1, #currentCrowding do
+    crowdingParts[n] = tostring(currentCrowding[n]);
+  end
   print(
     "RBS_SPREAD_END moves=" .. tostring(moves)
     .. " rounds=" .. tostring(rounds)
@@ -2982,6 +3112,10 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
     .. " movers=" .. tostring(#movers)
     .. " target=" .. tostring(target)
     .. " land=" .. tostring(land)
+    .. " room=" .. tostring(room)
+    .. " crowding_max_before=" .. tostring(crowdingBefore[1] or 0)
+    .. " crowding_max_after=" .. tostring(currentCrowding[1] or 0)
+    .. " crowding=" .. table.concat(crowdingParts, ",")
   );
   return moves, minAfter;
 end
