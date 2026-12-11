@@ -156,23 +156,36 @@
 --     so the closest pair is pushed apart before the rest is evened out).
 --     The target is SPREAD_TARGET_PERCENT of the ideal spacing for the
 --     passable land per major (at least the stock buffer plus one), so a
---     civilization already that far from every neighbour gains nothing by
---     moving and the pass does not push starts to the map's edges to widen
---     gaps that are already wide. A plot qualifies only if the civilization could have
+--     civilization already that far from every neighbour gains nothing
+--     from this list by moving. When that list stays the same, a move may
+--     still lower crowding (SPREAD_CROWDING): each start's crowding is the
+--     sum, over every other major closer than the room (the ideal spacing,
+--     rounded), of how much closer. Such a move must lower the crowding of
+--     a start that has the largest crowding; the crowding of every start,
+--     sorted from the largest, must shrink (compared from the largest
+--     first); and it is made only while the largest crowding is at least
+--     SPREAD_CROWDING_MIN_PERCENT of the room. So a start with neighbours
+--     on every side is relieved, though its nearest neighbour is above the
+--     target, while starts with only a little crowding stay where they
+--     are rather than drifting toward the map's edges. A move never
+--     lowers the capped list. A plot qualifies only if the civilization could have
 --     picked it (the stock checks, with its own desert and edge
 --     exceptions), it keeps the stock distance from every other major, and,
 --     against the plot the civilization held before the pass, its ring
 --     fertility (with its tile bonus) is at most SPREAD_FERTILITY_DROP
---     lower, it meets at least as many enforced tiers and scores at least
+--     lower (SPREAD_CROWDING_FERTILITY_DROP for a move that only lowers
+--     crowding), it meets at least as many enforced tiers and scores at least
 --     as high a preference; and the plot holds no resource or only a
 --     bonus resource (the final top-up removes it). Civilizations take
 --     one move at a time: each step finds every civilization's best
 --     qualifying plot and makes the single best move of them all (the
---     largest capped list, then the plot nearest the one the civilization
+--     largest capped list, then the smallest crowding, then the plot
+--     nearest the one the civilization
 --     held before the pass, then more fertile, then lower plot index, then
---     plan order), so of two crowded neighbours the one with the shorter
---     fix moves; at most SPREAD_MAX_ROUNDS times as many steps as there
---     are civilizations that may move, ending when no move grows the list. A
+--     plan order), so of two neighbours closer than the target the one
+--     with the shorter fix moves; at most SPREAD_MAX_ROUNDS times as many steps as there
+--     are civilizations that may move, ending when no qualifying move is
+--     left. A
 --     start on a stock fallback plot, or handed out as a leftover, stays
 --     where it is. City-states are placed afterwards and see the moved
 --     starts.
@@ -233,7 +246,7 @@
 
 RoseBetterStarts = RoseBetterStarts or {};
 
-local BIAS_VERSION = 9;
+local BIAS_VERSION = 12;
 local ENFORCE_START_BIASES = true;
 -- The spreading pass after the re-matching (see the header); false leaves
 -- every start where the picks and the re-matching put it.
@@ -241,14 +254,29 @@ local SPREAD_STARTS = true;
 -- Spreading: the most a moved civilization's ring fertility (with its tile
 -- bonus, in the engine's units) may drop below the plot it held before the
 -- pass, and the step limit: at most SPREAD_MAX_ROUNDS times as many moves as
--- there are civilizations that may move.
-local SPREAD_FERTILITY_DROP = 15;
+-- there are civilizations that may move. The drop allows a less fertile plot
+-- because the normalizer evens the yields around every final start after
+-- this pass; it does not even the land beyond them, so the drop stays capped,
+-- and a move that only lowers crowding (SPREAD_CROWDING) may drop at most
+-- SPREAD_CROWDING_FERTILITY_DROP: relieving a little crowding is not worth
+-- poorer land for the civilization's later cities.
+local SPREAD_FERTILITY_DROP = 30;
+local SPREAD_CROWDING_FERTILITY_DROP = 15;
 local SPREAD_MAX_ROUNDS = 8;
 -- Spreading: the target spacing, as a percentage of the ideal spacing (the
 -- distance between neighbouring centres when every major's share of the
 -- passable land is a perfect hexagon). Distances at or above the target count
--- as the target, so only civilizations closer than it to a neighbour move.
+-- as the target, so only civilizations closer than it to a neighbour gain
+-- from that list (crowding moves are separate, see SPREAD_CROWDING).
 local SPREAD_TARGET_PERCENT = 75;
+-- Spreading: when the capped list stays the same, a move may lower crowding
+-- (see the header); false leaves only the capped list. The room is
+-- SPREAD_ROOM_PERCENT of the ideal spacing, rounded to the nearest tile, and
+-- such a move is made only while the largest crowding is at least
+-- SPREAD_CROWDING_MIN_PERCENT of the room.
+local SPREAD_CROWDING = true;
+local SPREAD_ROOM_PERCENT = 100;
+local SPREAD_CROWDING_MIN_PERCENT = 25;
 -- The food and production top-up at each final start (see the header);
 -- false applies the stock top-up at each pick instead.
 local FINAL_TOP_UP = true;
@@ -330,6 +358,12 @@ local FEATURE_ADJACENT_MINIMUM = 1;
 local RARE_FEATURE_MINIMUM = 1;
 local RESOURCE_MINIMUM = 1;
 local COAST_MINIMUM = 1;
+-- On a Balanced start (Start Position 1) a civilization avoids plots within
+-- this many tiles of a natural wonder whenever it has a plot as good for
+-- its enforced tiers farther away (the stock buffer is 2, measured over a
+-- square window, and Legendary has none, which stays so); biases outrank
+-- the distance. 0 keeps the stock buffer alone.
+local BALANCED_NATURAL_WONDER_DISTANCE = 4;
 -- A coast bias counts only water of a body of at least this many connected
 -- non-lake water plots, so a small enclosed inland sea (the engine calls a
 -- body a lake only below OCEAN_MIN_WATER_SIZE, 10) is not the sea a coastal
@@ -366,6 +400,7 @@ local BaseSetStartMajor = nil;
 local BaseInitStartBias = nil;
 local BaseSetStartMinor = nil;
 local BaseRemoveBonus = nil;
+local BaseAddResourcesLegendary = nil;
 
 local function AddChecksum(checksum, value)
   return (checksum * 31 + value) % CHECKSUM_MODULUS;
@@ -1010,6 +1045,42 @@ local function ValidAdjacentDetail(self, plot)
   return not rejected, not desertRejected, rowsOk, desert;
 end
 
+-- The natural wonder plots, in index order, read on first use and reset when
+-- the regions are planned (natural wonders are placed before the starts).
+local NaturalWonderPlots = nil;
+
+-- Whether this generation is a Balanced start (set when the regions are
+-- planned; read by the placed line).
+local BalancedStart = false;
+
+-- Whether a plot lies within the Balanced natural wonder distance (always
+-- false on other starts). self may be nil (the log): BalancedStart decides.
+local function NearNaturalWonder(self, plot)
+  local balanced = BalancedStart;
+  if self ~= nil then
+    balanced = (self.uiStartConfig == 1);
+  end
+  if not balanced or BALANCED_NATURAL_WONDER_DISTANCE <= 0 then
+    return false;
+  end
+  if NaturalWonderPlots == nil then
+    NaturalWonderPlots = {};
+    for plotIndex = 0, Map.GetPlotCount() - 1 do
+      local other = Map.GetPlotByIndex(plotIndex);
+      if other ~= nil and other:IsNaturalWonder() then
+        NaturalWonderPlots[#NaturalWonderPlots + 1] = plotIndex;
+      end
+    end
+  end
+  local plotIndex = plot:GetIndex();
+  for n = 1, #NaturalWonderPlots do
+    if Map.GetPlotDistance(plotIndex, NaturalWonderPlots[n]) <= BALANCED_NATURAL_WONDER_DISTANCE then
+      return true;
+    end
+  end
+  return false;
+end
+
 -- The stock __SetStartMajor checks, in the stock order, without the distance
 -- check against other majors (applied at pick time against the starts
 -- already placed). Returns "ok", "restricted" (fails only the desert cap or
@@ -1262,6 +1333,7 @@ local function CollectRegionCandidates(self, regionIndex, plotIndices)
           DesertOnly = desertOnly,
           DesertCount = desert,
           EdgeOnly = edgeOnly,
+          NearWonder = NearNaturalWonder(self, plot),
           CentreDistance = (centre ~= nil) and Map.GetPlotDistance(plotIndex, centre) or 0
         };
       end
@@ -1408,8 +1480,18 @@ local function BestCandidateForCiv(profile, candidates, placedPlots, limit, enfo
     end
   end
 
+  -- On a Balanced start, plots near a natural wonder count only when no plot
+  -- at the best level is clear of one (biases outrank the distance).
+  local clearAtLevel = false;
+  for n = 1, #evaluated do
+    local entry = evaluated[n];
+    if entry.MetCount == bestMet and entry.Candidate.NearWonder ~= true then
+      clearAtLevel = true;
+      break;
+    end
+  end
   local function AtLevel(entry)
-    return entry.MetCount == bestMet;
+    return entry.MetCount == bestMet and (not clearAtLevel or entry.Candidate.NearWonder ~= true);
   end
 
   local bestFertility = nil;
@@ -1533,6 +1615,8 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
   StockStartRows = { Min = self.uiStartMinY or 0, Max = self.uiStartMaxY or 0 };
   RegionCentres = {};
   SeaSizes = nil;
+  NaturalWonderPlots = nil;
+  BalancedStart = (self.uiStartConfig == 1);
 
   for r = 0, regionCount - 1 do
     local plotIndices = nil;
@@ -2096,6 +2180,7 @@ local function PrintPlaced(entry, plot)
     .. " edge=" .. YesNo(entry.EdgeOnly == true)
     .. " centre_distance=" .. tostring(CentreDistanceOf(entry.Region, plotIndex))
     .. " sea=" .. tostring(plotIndex ~= nil and AdjacentSeaSize(Map.GetPlotByIndex(plotIndex)) or 0)
+    .. " wonder=" .. ((not BalancedStart) and "-" or YesNo(plotIndex ~= nil and NearNaturalWonder(nil, Map.GetPlotByIndex(plotIndex))))
   );
 end
 
@@ -2600,6 +2685,41 @@ local function SpreadTarget(majorCount, limit)
   return target, land;
 end
 
+-- The crowding room (see SPREAD_ROOM_PERCENT): the ideal spacing for land
+-- passable plots per major, scaled and rounded to the nearest whole tile,
+-- the largest s with (s - 1/2)^2 <= (4a - 1) / 3 * percent^2 / 100^2, in
+-- integers: 30000 * majors * (2s - 1)^2 <= 4 * (4 * land - majors) *
+-- percent^2. Never below the target. 0 with SPREAD_CROWDING off.
+local function SpreadRoom(majorCount, land, target)
+  if not SPREAD_CROWDING or majorCount <= 0 then
+    return 0;
+  end
+  local rhs = 4 * (4 * land - majorCount) * SPREAD_ROOM_PERCENT * SPREAD_ROOM_PERCENT;
+  local s = 0;
+  while 30000 * majorCount * (2 * s + 1) * (2 * s + 1) <= rhs do
+    s = s + 1;
+  end
+  if s < target then
+    s = target;
+  end
+  return s;
+end
+
+-- True when the crowding list left (sorted from the largest) is smaller than
+-- right (same length), compared from the first element.
+local function CrowdingLess(left, right)
+  for n = 1, #left do
+    if left[n] ~= right[n] then
+      return left[n] < right[n];
+    end
+  end
+  return false;
+end
+
+local function SortDescending(a, b)
+  return a > b;
+end
+
 -- The spreading pass over the final plots. finalPlot (listIndex -> plot) is
 -- updated in place, and so are the stock lists of placed starts
 -- (majorStartPlots, majorCopy) that the city-state buffers, the leftover
@@ -2693,8 +2813,10 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
           local _, met, score = Evaluate(mover, plot);
           mover.OrigMet = met;
           mover.OrigScore = score;
+          mover.OrigNearWonder = (current.NearWonder == true);
           mover.Fertility = FertilityOf(mover.Profile, current);
           mover.FloorFertility = mover.Fertility - SPREAD_FERTILITY_DROP;
+          mover.CrowdingFloorFertility = mover.Fertility - SPREAD_CROWDING_FERTILITY_DROP;
           movers[#movers + 1] = mover;
         end
       end
@@ -2733,17 +2855,44 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
   end
 
   local target, land = SpreadTarget(count, limit);
+  local room = SpreadRoom(count, land, target);
+  -- A slot's crowding (see the header; skip as above), and every slot's,
+  -- sorted from the largest.
+  local function CrowdingOf(a, skip)
+    local crowding = 0;
+    for b = 1, count do
+      if b ~= a and b ~= skip and dist[a][b] < room then
+        crowding = crowding + room - dist[a][b];
+      end
+    end
+    return crowding;
+  end
+  local function CrowdingList()
+    local list = {};
+    for a = 1, count do
+      list[a] = CrowdingOf(a, nil);
+    end
+    table.sort(list, SortDescending);
+    return list;
+  end
   local before = NearestList();
   local current = before;
   local currentCapped = SpreadCapped(current, target);
+  local crowdingBefore = CrowdingList();
+  local currentCrowding = crowdingBefore;
   local moves = 0;
   local rounds = 0;
-  -- Options ordered by the capped list, then the shortest move from the plot
-  -- held before the pass, then fertility, then the lower plot index.
+  -- Options ordered by the capped list, then the crowding, then the shortest
+  -- move from the plot held before the pass, then fertility, then the lower
+  -- plot index.
   local function SpreadOptionGreater(left, right)
     if SpreadGreater(left.Capped, right.Capped) then
       return true;
     elseif SpreadGreater(right.Capped, left.Capped) then
+      return false;
+    elseif CrowdingLess(left.Crowding, right.Crowding) then
+      return true;
+    elseif CrowdingLess(right.Crowding, left.Crowding) then
       return false;
     elseif left.Shift ~= right.Shift then
       return left.Shift < right.Shift;
@@ -2754,26 +2903,39 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
   end
 
   -- A mover's best usable option against the current starts, with whether
-  -- its enforced tiers are all met there; nil when no move grows the list.
+  -- its enforced tiers are all met there; nil when no move grows the list
+  -- or, keeping it, lowers the crowding.
   local function BestSpreadOption(mover)
     local a = mover.Slot;
-    -- Every other slot's nearest neighbour without this one, so a
-    -- candidate's list costs one distance per slot.
+    -- Every other slot's nearest neighbour and crowding without this one, so
+    -- a candidate's lists cost one distance per slot.
     local without = {};
+    local crowdingWithout = {};
+    local crowdingNow = {};
     for b = 1, count do
+      crowdingNow[b] = CrowdingOf(b, nil);
       if b ~= a then
         without[b] = NearestOf(b, a);
+        crowdingWithout[b] = CrowdingOf(b, a);
       end
     end
+    -- Crowding-only moves: only while the largest crowding is high enough,
+    -- and only those lowering a start that has it.
+    local largest = currentCrowding[1] or 0;
+    local crowdingOpen = largest > 0 and largest * 100 >= room * SPREAD_CROWDING_MIN_PERCENT;
     local options = {};
     local candidates = mover.Candidates;
     for c = 1, #candidates do
       local candidate = candidates[c];
-      if candidate.PlotIndex ~= slots[a].PlotIndex and AllowedFor(mover.Profile, candidate) then
+      if candidate.PlotIndex ~= slots[a].PlotIndex and AllowedFor(mover.Profile, candidate)
+        and (candidate.NearWonder ~= true or mover.OrigNearWonder) then
         local fertility = FertilityOf(mover.Profile, candidate);
         if fertility >= mover.FloorFertility then
           local list = {};
+          local crowding = {};
           local own = SPREAD_FAR;
+          local ownCrowding = 0;
+          local relieves = false;
           local spaced = true;
           for b = 1, count do
             if b ~= a then
@@ -2790,17 +2952,36 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
                 nearest = d;
               end
               list[#list + 1] = nearest;
+              local pressure = 0;
+              if d < room then
+                pressure = room - d;
+              end
+              ownCrowding = ownCrowding + pressure;
+              crowding[#crowding + 1] = crowdingWithout[b] + pressure;
+              if crowdingNow[b] == largest and crowdingWithout[b] + pressure < largest then
+                relieves = true;
+              end
             end
           end
           if spaced then
             list[#list + 1] = own;
             table.sort(list);
+            if crowdingNow[a] == largest and ownCrowding < largest then
+              relieves = true;
+            end
+            crowding[#crowding + 1] = ownCrowding;
+            table.sort(crowding, SortDescending);
             local capped = SpreadCapped(list, target);
-            if SpreadGreater(capped, currentCapped) then
+            if SpreadGreater(capped, currentCapped)
+              or (crowdingOpen and relieves and fertility >= mover.CrowdingFloorFertility
+                and not SpreadGreater(currentCapped, capped)
+                and CrowdingLess(crowding, currentCrowding)) then
               options[#options + 1] = {
                 Candidate = candidate,
                 List = list,
                 Capped = capped,
+                Crowding = crowding,
+                OwnCrowding = ownCrowding,
                 Fertility = fertility,
                 Own = own,
                 Shift = Map.GetPlotDistance(candidate.PlotIndex, mover.OrigPlotIndex)
@@ -2862,6 +3043,7 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
       local fromPlot = slots[a].Plot;
       local fromIndex = slots[a].PlotIndex;
       local nearestBefore = NearestOf(a, nil);
+      local crowdingOwnBefore = CrowdingOf(a, nil);
       local fertilityBefore = mover.Fertility;
       slots[a].Plot = plot;
       slots[a].PlotIndex = plot:GetIndex();
@@ -2874,6 +3056,7 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
       end
       current = NearestList();
       currentCapped = SpreadCapped(current, target);
+      currentCrowding = CrowdingList();
       mover.Fertility = option.Fertility;
       finalPlot[entry.ListIndex] = plot;
       entry.FinalPlot = plot;
@@ -2904,6 +3087,8 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
         .. " fertility_after=" .. tostring(option.Fertility)
         .. " satisfied=" .. YesNo(entry.Satisfied)
         .. " round=" .. tostring(step)
+        .. " crowding_before=" .. tostring(crowdingOwnBefore)
+        .. " crowding_after=" .. tostring(CrowdingOf(a, nil))
       );
     end
   end
@@ -2914,6 +3099,10 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
   for n = 1, #current do
     parts[n] = tostring(current[n]);
   end
+  local crowdingParts = {};
+  for n = 1, #currentCrowding do
+    crowdingParts[n] = tostring(currentCrowding[n]);
+  end
   print(
     "RBS_SPREAD_END moves=" .. tostring(moves)
     .. " rounds=" .. tostring(rounds)
@@ -2923,6 +3112,10 @@ local function SpreadStarts(self, plan, finalPlot, fallbackPlots)
     .. " movers=" .. tostring(#movers)
     .. " target=" .. tostring(target)
     .. " land=" .. tostring(land)
+    .. " room=" .. tostring(room)
+    .. " crowding_max_before=" .. tostring(crowdingBefore[1] or 0)
+    .. " crowding_max_after=" .. tostring(currentCrowding[1] or 0)
+    .. " crowding=" .. table.concat(crowdingParts, ",")
   );
   return moves, minAfter;
 end
@@ -3844,6 +4037,237 @@ local function RoseRemoveBonus(self, plot)
   return BaseRemoveBonus(self, plot);
 end
 
+-- The Legendary start's resource step (stock __AddResourcesLegendary, Start
+-- Position 3). The stock version means to give every major start the early
+-- strategics, START_LEGENDARY_LUXURY_QUANTITY luxuries of a type already
+-- within four tiles and START_LEGENDARY_BONUS_QUANTITY bonuses (two more for
+-- each luxury it could not place), all within two tiles, but its luxury
+-- lookup compares a resource index with a hash and finds nothing, and its
+-- counters are shared by all starts, so the first start takes the bonuses
+-- and, once a start sits within four tiles of another continent, every later
+-- start gets none. Here each start gets its own counters (a start within
+-- four tiles of another continent gets no luxury and, as the stock's
+-- arithmetic intends, the compensating bonuses for one luxury fewer; the
+-- border test counts land only, see LegendaryDivide; the bonuses are food
+-- and production ones only), the luxuries are of
+-- the types found within four tiles, and
+-- every choice is the (plot, resource) pair with the smallest seed-derived
+-- key on a legal empty plot one or two tiles away that is closer to this
+-- start than to any other, never a start and never a natural wonder. The
+-- stock strategic step runs unchanged. false runs the stock function.
+local LEGENDARY_FIX = true;
+local LEGENDARY_LUXURY_KEY_OFFSET = 5000;
+local LEGENDARY_BONUS_KEY_OFFSET = 6000;
+
+-- Whether land of two different continents lies within four tiles of the
+-- start: the stock __IsContinentalDivide's intent, which also counts the
+-- water around a coast (its continent type reads below 0) as a second
+-- continent and so marks nearly every coastal start.
+local function LegendaryDivide(start)
+  local first = nil;
+  local around = CollectWithin(start, 4);
+  local own = start:GetContinentType();
+  if own ~= nil and own >= 0 then
+    first = own;
+  end
+  for n = 1, #around do
+    local plot = Map.GetPlotByIndex(around[n].PlotIndex);
+    local continent = nil;
+    if plot ~= nil then
+      continent = plot:GetContinentType();
+    end
+    if continent ~= nil and continent >= 0 then
+      if first == nil then
+        first = continent;
+      elseif continent ~= first then
+        return true;
+      end
+    end
+  end
+  return false;
+end
+
+-- The luxuries, and the bonuses the final top-up may place (food bonuses
+-- that give Food and production bonuses that give Production; not the
+-- Gold-only Copper, Crabs or Maize the stock step could pick), by index.
+local function LegendaryResourceLists()
+  local luxuries = {};
+  for row in GameInfo.Resources() do
+    if row.ResourceClassType == "RESOURCECLASS_LUXURY" then
+      luxuries[#luxuries + 1] = { Index = row.Index, Type = row.ResourceType, Hash = row.Hash };
+    end
+  end
+  local food, production = LoadTopUpBonuses();
+  local bonuses = {};
+  local seen = {};
+  for _, list in ipairs({ food, production }) do
+    for n = 1, #list do
+      if seen[list[n].Index] ~= true then
+        seen[list[n].Index] = true;
+        bonuses[#bonuses + 1] = list[n];
+      end
+    end
+  end
+  table.sort(luxuries, function(left, right) return left.Index < right.Index; end);
+  table.sort(bonuses, function(left, right) return left.Index < right.Index; end);
+  return luxuries, bonuses;
+end
+
+-- Places one resource of the list on the best legal plot one or two tiles
+-- from the start; returns the label "TYPE@plot" or nil.
+local function PlaceLegendary(start, resources, starts, reserved, seed, offset)
+  local options = {};
+  local nearby = CollectWithin(start, 2);
+  for n = 1, #nearby do
+    local plotIndex = nearby[n].PlotIndex;
+    local plot = Map.GetPlotByIndex(plotIndex);
+    if plot ~= nil and reserved[plotIndex] ~= true and plot:GetResourceCount() == 0
+      and not plot:IsNaturalWonder() then
+      local own = nearby[n].Distance;
+      local closer = true;
+      for k = 1, #starts do
+        if starts[k]:GetIndex() ~= start:GetIndex() and Map.GetPlotDistance(plotIndex, starts[k]:GetIndex()) <= own then
+          closer = false;
+          break;
+        end
+      end
+      if closer then
+        for r = 1, #resources do
+          local resource = resources[r];
+          if ResourceBuilder.CanHaveResource(plot, resource.Hash) then
+            local key = 0;
+            if RoseBetterStarts.GetTieBreakKey ~= nil then
+              key = RoseBetterStarts.GetTieBreakKey(seed, start:GetIndex(), offset + resource.Index, plotIndex);
+            end
+            options[#options + 1] = { Key = key, Plot = plot, PlotIndex = plotIndex, Resource = resource };
+          end
+        end
+      end
+    end
+  end
+  table.sort(options, function(left, right)
+    if left.Key ~= right.Key then
+      return left.Key < right.Key;
+    elseif left.PlotIndex ~= right.PlotIndex then
+      return left.PlotIndex < right.PlotIndex;
+    end
+    return left.Resource.Index < right.Resource.Index;
+  end);
+  -- The best pair the plot reads back; a refused pair passes to the next.
+  for k = 1, #options do
+    local best = options[k];
+    ResourceBuilder.SetResourceType(best.Plot, best.Resource.Hash, 1);
+    if best.Plot:GetResourceCount() > 0 and best.Plot:GetResourceType() == best.Resource.Index then
+      return tostring(best.Resource.Type) .. "@" .. tostring(best.PlotIndex), best;
+    end
+    if best.Plot:GetResourceCount() > 0 then
+      ResourceBuilder.SetResourceType(best.Plot, -1);
+    end
+  end
+  return nil;
+end
+
+local function LegendaryAdditions(self)
+  local startIndex = 1;
+  local startEra = GameInfo.Eras[GameConfiguration.GetStartEra()];
+  if startEra ~= nil then
+    startIndex = startEra.ChronologyIndex;
+  end
+  local luxuryQuota = GlobalParameters.START_LEGENDARY_LUXURY_QUANTITY or 1;
+  local bonusQuota = GlobalParameters.START_LEGENDARY_BONUS_QUANTITY or 2;
+  local luxuries, bonuses = LegendaryResourceLists();
+  local seed = GetSeed();
+  local starts = self.majorStartPlots or {};
+  local reserved = {};
+  for n = 1, #starts do
+    reserved[starts[n]:GetIndex()] = true;
+  end
+  local checksum = 17;
+  local added = 0;
+  local luxuriesByStart = {};
+  for n = 1, #starts do
+    local start = starts[n];
+    self:__BalancedStrategic(start, startIndex);
+    local divide = LegendaryDivide(start);
+    local luxuryLabels = {};
+    local missed = 0;
+    if divide then
+      missed = math.max(0, luxuryQuota - 1);
+    else
+      -- The luxury types already within four tiles, in resource order.
+      local seen = {};
+      local wanted = {};
+      local around = CollectWithin(start, 4);
+      for k = 1, #around do
+        if around[k].Resource >= 0 then
+          seen[around[k].Resource] = true;
+        end
+      end
+      for k = 1, #luxuries do
+        if seen[luxuries[k].Index] == true then
+          wanted[#wanted + 1] = luxuries[k];
+        end
+      end
+      for q = 1, luxuryQuota do
+        local label = nil;
+        local placed = nil;
+        if #wanted > 0 then
+          label, placed = PlaceLegendary(start, wanted, starts, reserved, seed, LEGENDARY_LUXURY_KEY_OFFSET);
+        end
+        if label ~= nil then
+          luxuryLabels[#luxuryLabels + 1] = label;
+          checksum = AddChecksum(checksum, placed.PlotIndex + 1);
+          checksum = AddChecksum(checksum, placed.Resource.Index + 1);
+          added = added + 1;
+        else
+          missed = missed + 1;
+        end
+      end
+    end
+    luxuriesByStart[start:GetIndex()] = #luxuryLabels;
+    local bonusWanted = bonusQuota + 2 * missed;
+    local bonusLabels = {};
+    for q = 1, bonusWanted do
+      local label, placed = PlaceLegendary(start, bonuses, starts, reserved, seed, LEGENDARY_BONUS_KEY_OFFSET + 100 * q);
+      if label == nil then
+        break;
+      end
+      bonusLabels[#bonusLabels + 1] = label;
+      checksum = AddChecksum(checksum, placed.PlotIndex + 1);
+      checksum = AddChecksum(checksum, placed.Resource.Index + 1);
+      added = added + 1;
+    end
+    checksum = AddChecksum(checksum, start:GetIndex() + 1);
+    print(
+      "RBS_LEGENDARY start=" .. tostring(start:GetIndex())
+      .. " divide=" .. YesNo(divide)
+      .. " luxury=" .. (#luxuryLabels > 0 and table.concat(luxuryLabels, ",") or (divide and "-" or "none"))
+      .. " bonus_wanted=" .. tostring(bonusWanted)
+      .. " bonus=" .. (#bonusLabels > 0 and table.concat(bonusLabels, ",") or "none")
+    );
+  end
+  RoseBetterStarts.LegendaryChecksum = checksum;
+  RoseBetterStarts.LegendaryAdded = added;
+  RoseBetterStarts.LegendaryLuxuryAllowance = luxuriesByStart;
+end
+
+-- An error inside the Legendary step is logged and map generation goes on
+-- with what was placed so far (the stock step does not run on top, since it
+-- would add its own copies). The fingerprint then reads legendary=-1, and
+-- the luxury cap allows no extra luxuries.
+local function RoseAddResourcesLegendary(self)
+  if not LEGENDARY_FIX then
+    return BaseAddResourcesLegendary(self);
+  end
+  local ok, problem = pcall(LegendaryAdditions, self);
+  if not ok then
+    print("RBS_LEGENDARY_ERROR error=" .. tostring(problem));
+    RoseBetterStarts.LegendaryChecksum = -1;
+    RoseBetterStarts.LegendaryAdded = -1;
+    RoseBetterStarts.LegendaryLuxuryAllowance = {};
+  end
+end
+
 function RoseBetterStarts.InstallStartBias()
   if RoseBetterStarts.StartBiasInstalled then
     return;
@@ -3867,5 +4291,9 @@ function RoseBetterStarts.InstallStartBias()
   if AssignStartingPlots.__RemoveBonus ~= nil then
     BaseRemoveBonus = AssignStartingPlots.__RemoveBonus;
     AssignStartingPlots.__RemoveBonus = RoseRemoveBonus;
+  end
+  if AssignStartingPlots.__AddResourcesLegendary ~= nil then
+    BaseAddResourcesLegendary = AssignStartingPlots.__AddResourcesLegendary;
+    AssignStartingPlots.__AddResourcesLegendary = RoseAddResourcesLegendary;
   end
 end
