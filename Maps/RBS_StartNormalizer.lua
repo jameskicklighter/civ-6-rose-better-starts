@@ -2,7 +2,9 @@
 -- Rose Better Starts
 -- Deterministic, map-generation-only strategic resource normalization, then
 -- a luxury floor and cap around each land start, then bonus resources that
--- raise weak land starts toward the average start.
+-- raise weak land starts toward the median start, with chop features and,
+-- as a last resort, terrain (the terrain balance; on Balanced also trimming
+-- strong starts). Switched off, the bonus evening aims at the average.
 -- ===========================================================================
 
 RoseBetterStarts = RoseBetterStarts or {};
@@ -12,7 +14,7 @@ include "RBS_StartBias";
 -- Equal-area regions on the maps that use them (installed per Create).
 include "RBS_EqualRegions";
 
-local VERSION = 9;
+local VERSION = 11;
 -- Diagnostic log lines (luxuries per start). Development copies keep them on;
 -- a release ships with false. They only print: nothing they compute reaches
 -- the map or the fingerprint, so peers with different settings still match.
@@ -46,7 +48,9 @@ local BONUS_KEY_OFFSET = 1000;
 -- start's own surroundings (within LUXURY_LOCAL_DISTANCE), then its
 -- continent, then the map, never a type the map lacks. Then no more than
 -- LUXURY_MAX_TILES luxury tiles may lie within LUXURY_RADIUS; extra copies go
--- first, farthest first. A second copy of a type gives no extra amenity,
+-- first, farthest first (on a Legendary start the cap is raised by the
+-- luxuries the Legendary step placed at that start, so it does not take them
+-- back). A second copy of a type gives no extra amenity,
 -- hence the count by type. Only resources change. Off, nothing changes and
 -- neither the log nor the fingerprint has luxury balance fields.
 local LUXURY_BALANCE = true;
@@ -58,6 +62,93 @@ local LUXURY_MAX_TILES = 3;
 -- Tie-break key offsets no other pass uses.
 local LUXURY_ADD_KEY_OFFSET = 3000;
 local LUXURY_REMOVE_KEY_OFFSET = 4000;
+-- Terrain balance, per Start Position setting (TERRAIN_BALANCE_SETTINGS).
+-- It pushes every land start toward the median land start within a
+-- tolerance band, in two steps; Balanced works in both directions,
+-- Standard and Legendary only lift (nothing is removed there, so the
+-- Legendary extras are never taken back):
+-- 1. Chops, after the luxury balance: the features that can be harvested
+--    (every feature with a Feature_Removes row: woods, rainforest, marsh;
+--    one each) within CHOP_RADIUS. A start below median - ChopTolerance
+--    gets woods (rainforest where a neighbour already had rainforest)
+--    CHOP_MIN_DISTANCE to CHOP_RADIUS out, the farthest first; with
+--    ChopRemove, a start above median + ChopTolerance loses marsh, then
+--    rainforest, then woods there. At most ChopMaxChanges per start; marsh
+--    is never added.
+-- 2. Yields, in place of the bonus evening's average target: the target is
+--    the median score (Target), read on the map as it stands then (on
+--    Legendary after its extras). A start below it gets, while below, a
+--    bonus resource (at most BonusMax), else woods or rainforest within
+--    YIELD_CHANGE_DISTANCE while its chops stay at or below the band's top
+--    (YieldFeatures), else, as a last resort, a terrain swap within
+--    YIELD_CHANGE_DISTANCE (TerrainSwaps; TERRAIN_SWAPS: hills stay hills,
+--    flat stays flat, and mountains, water, river courses and coastlines
+--    never change), at most YieldMaxChanges in all.
+--    With Trim, a start more than TrimMargin above it loses up to TrimMax
+--    bonus resources TRIM_DISTANCE out (never the last food or production
+--    bonus within two tiles), else woods or rainforest there while its
+--    chops stay inside the band.
+-- Start biases come first: nothing removes a feature, swaps a terrain or
+-- removes a resource of the civilization's own StartBias rows (the tiers
+-- the start-bias module enforces), nor a terrain its ability scores
+-- (CIV_SCORE_BONUSES). Every feature, terrain or trim change lies farther
+-- than TERRAFORM_ISOLATION from every other start, and every added bonus
+-- outside every other start's score (as in the bonus evening), so no change
+-- reaches another start's chops, score or bias and the order of the starts
+-- cannot change the result. The woods and rainforest rungs need the chop band, so
+-- they run only where Chop is on. Off, or on a setting whose entry is not
+-- enabled, the old steps run unchanged (the average bonus evening) and
+-- neither the log nor the fingerprint has terraform fields.
+local TERRAIN_BALANCE = true;
+-- One entry per Start Position setting (1 Balanced, 2 Standard, 3
+-- Legendary); every knob is read from the entry. Enabled = false, or no
+-- entry, keeps that setting's old behaviour exactly.
+local TERRAIN_BALANCE_SETTINGS = {
+  [1] = {
+    Enabled = true, Target = "median",
+    Chop = true, ChopRemove = true, ChopTolerance = 2, ChopMaxChanges = 4,
+    BonusMax = 3, YieldFeatures = true, TerrainSwaps = true, YieldMaxChanges = 6,
+    Trim = true, TrimMargin = 6, TrimMax = 3
+  },
+  [2] = {
+    Enabled = true, Target = "median",
+    Chop = true, ChopRemove = false, ChopTolerance = 3, ChopMaxChanges = 4,
+    BonusMax = 3, YieldFeatures = true, TerrainSwaps = true, YieldMaxChanges = 6,
+    Trim = false, TrimMargin = 6, TrimMax = 3
+  },
+  [3] = {
+    Enabled = true, Target = "median",
+    Chop = true, ChopRemove = false, ChopTolerance = 2, ChopMaxChanges = 4,
+    BonusMax = 3, YieldFeatures = true, TerrainSwaps = true, YieldMaxChanges = 6,
+    Trim = false, TrimMargin = 6, TrimMax = 3
+  }
+};
+local CHOP_RADIUS = 3;
+local CHOP_MIN_DISTANCE = 2;
+local YIELD_CHANGE_DISTANCE = 2;
+local TRIM_DISTANCE = 2;
+local TERRAFORM_ISOLATION = 3;
+local CHOP_ADD_KEY_OFFSET = 7000;
+local CHOP_REMOVE_KEY_OFFSET = 7500;
+local YIELD_FEATURE_KEY_OFFSET = 8000;
+local TERRAIN_SWAP_KEY_OFFSET = 8500;
+local TRIM_RESOURCE_KEY_OFFSET = 9000;
+local TRIM_FEATURE_KEY_OFFSET = 9500;
+-- The only terrain changes: each a better terrain of the same relief.
+local TERRAIN_SWAPS = {
+  { From = "TERRAIN_DESERT",       To = "TERRAIN_PLAINS" },
+  { From = "TERRAIN_DESERT_HILLS", To = "TERRAIN_PLAINS_HILLS" },
+  { From = "TERRAIN_TUNDRA",       To = "TERRAIN_PLAINS" },
+  { From = "TERRAIN_TUNDRA_HILLS", To = "TERRAIN_PLAINS_HILLS" },
+  { From = "TERRAIN_SNOW",         To = "TERRAIN_TUNDRA" },
+  { From = "TERRAIN_SNOW_HILLS",   To = "TERRAIN_TUNDRA_HILLS" }
+};
+-- Chop removal order: marsh first, woods last; any other chop feature after.
+local CHOP_REMOVAL_RANKS = { FEATURE_MARSH = 0, FEATURE_JUNGLE = 1, FEATURE_FOREST = 2 };
+-- Codes folded into the fingerprint, one per kind of change.
+local TERRAFORM_KIND_CODES = {
+  chop_add = 1, chop_remove = 2, yield_feature = 3, terrain = 4, trim_resource = 5, trim_feature = 6
+};
 local CHECKSUM_MODULUS = 2147483647;
 local MIX_MULTIPLIER = 48271;
 
@@ -823,11 +914,14 @@ end
 -- whose placement failed before is skipped. The plot must be closer to this
 -- start than to any other and, for a first-ring plot, also farther than
 -- BONUS_SCORE_RADIUS from every other start, so no bonus enters another
--- start's score.
-local function FindBonusPair(startRecord, yields, reservedStartPlots, ownerStarts, seed, failedPairs)
+-- start's score. isolation widens that reach; nil keeps
+-- BONUS_SCORE_RADIUS, which is all a resource needs, since chops count
+-- features only.
+local function FindBonusPair(startRecord, yields, reservedStartPlots, ownerStarts, seed, failedPairs, isolation)
   local best = nil;
   local nearby = startRecord.Nearby;
   local bonuses = yields.Bonuses;
+  local reach = isolation or BONUS_SCORE_RADIUS;
 
   for n = 1, #nearby do
     local entry = nearby[n];
@@ -842,7 +936,7 @@ local function FindBonusPair(startRecord, yields, reservedStartPlots, ownerStart
       if not plot:IsImpassable()
         and not plot:IsNaturalWonder()
         and plot:GetResourceCount() == 0
-        and IsCloserThanOthers(plotIndex, math.max(distance, BONUS_SCORE_RADIUS), startRecord.PlotIndex, ownerStarts) then
+        and IsCloserThanOthers(plotIndex, math.max(distance, reach), startRecord.PlotIndex, ownerStarts) then
         for bonusNumber = 1, #bonuses do
           local bonus = bonuses[bonusNumber];
           local gain = weight * bonus.Yield;
@@ -904,6 +998,41 @@ local function LandStartsByScore(starts, yields)
   return land, total;
 end
 
+-- Places the pair FindBonusPair chose and reads it back. A placement the
+-- game refused is marked in failedPairs and logged; a kept one is appended
+-- to placements as { PlayerID, PlotIndex, ResourceIndex }. Returns true when
+-- the bonus is on the map.
+local function PlaceBonusPair(startRecord, pair, failedPairs, placements)
+  ResourceBuilder.SetResourceType(pair.Plot, pair.Bonus.Hash, 1);
+  local placedResourceIndex = pair.Plot:GetResourceType();
+  if placedResourceIndex ~= pair.Bonus.Index then
+    failedPairs[tostring(pair.PlotIndex) .. ":" .. tostring(pair.Bonus.Index)] = true;
+    print(
+      "RBS_BONUS_FAILED player=" .. tostring(startRecord.PlayerID)
+      .. " start=" .. tostring(startRecord.PlotIndex)
+      .. " resource=" .. pair.Bonus.Type
+      .. " plot=" .. tostring(pair.PlotIndex)
+      .. " expected_index=" .. tostring(pair.Bonus.Index)
+      .. " actual_index=" .. tostring(placedResourceIndex)
+    );
+    return false;
+  end
+  placements[#placements + 1] = {
+    PlayerID = startRecord.PlayerID,
+    PlotIndex = pair.PlotIndex,
+    ResourceIndex = pair.Bonus.Index
+  };
+  print(
+    "RBS_BONUS player=" .. tostring(startRecord.PlayerID)
+    .. " start=" .. tostring(startRecord.PlotIndex)
+    .. " resource=" .. pair.Bonus.Type
+    .. " plot=" .. tostring(pair.PlotIndex)
+    .. " distance=" .. tostring(pair.Distance)
+    .. " gain=" .. tostring(pair.Gain)
+  );
+  return true;
+end
+
 -- Land starts from the lowest score up. The target is the average score of
 -- every land start before any bonus, rounded up, so score >= target exactly
 -- when score * starts >= total. A bonus plot lies outside every other
@@ -938,33 +1067,8 @@ local function EvenBonusResources(starts, reservedStartPlots, ownerStarts, seed,
         break;
       end
 
-      ResourceBuilder.SetResourceType(pair.Plot, pair.Bonus.Hash, 1);
-      local placedResourceIndex = pair.Plot:GetResourceType();
-      if placedResourceIndex ~= pair.Bonus.Index then
-        failedPairs[tostring(pair.PlotIndex) .. ":" .. tostring(pair.Bonus.Index)] = true;
-        print(
-          "RBS_BONUS_FAILED player=" .. tostring(startRecord.PlayerID)
-          .. " start=" .. tostring(startRecord.PlotIndex)
-          .. " resource=" .. pair.Bonus.Type
-          .. " plot=" .. tostring(pair.PlotIndex)
-          .. " expected_index=" .. tostring(pair.Bonus.Index)
-          .. " actual_index=" .. tostring(placedResourceIndex)
-        );
-      else
+      if PlaceBonusPair(startRecord, pair, failedPairs, placements) then
         added = added + 1;
-        placements[#placements + 1] = {
-          PlayerID = startRecord.PlayerID,
-          PlotIndex = pair.PlotIndex,
-          ResourceIndex = pair.Bonus.Index
-        };
-        print(
-          "RBS_BONUS player=" .. tostring(startRecord.PlayerID)
-          .. " start=" .. tostring(startRecord.PlotIndex)
-          .. " resource=" .. pair.Bonus.Type
-          .. " plot=" .. tostring(pair.PlotIndex)
-          .. " distance=" .. tostring(pair.Distance)
-          .. " gain=" .. tostring(pair.Gain)
-        );
       end
       -- Read back from the map, so a failed placement that left another
       -- resource still counts as it stands.
@@ -1238,7 +1342,11 @@ local function BalanceLuxuries(starts, reservedStartPlots, ownerStarts, seed, ch
 
     -- Cap.
     local failedRemovals = {};
-    while #state.Tiles > LUXURY_MAX_TILES do
+    local allowance = 0;
+    if RoseBetterStarts.LegendaryLuxuryAllowance ~= nil then
+      allowance = RoseBetterStarts.LegendaryLuxuryAllowance[startRecord.PlotIndex] or 0;
+    end
+    while #state.Tiles > LUXURY_MAX_TILES + allowance do
       local removal = FindLuxuryRemoval(startRecord, state, reservedStartPlots, ownerStarts, seed, failedRemovals);
       if removal == nil then
         break;
@@ -1291,6 +1399,879 @@ local function BalanceLuxuries(starts, reservedStartPlots, ownerStarts, seed, ch
     .. " removed=" .. tostring(removedTotal)
     .. " types3_min=" .. tostring(fewestTypes or 0)
     .. " types3_max=" .. tostring(mostTypes or 0)
+  );
+end
+
+-- ---------------------------------------------------------------------------
+-- Terrain balance (the settings enabled in TERRAIN_BALANCE_SETTINGS).
+-- ---------------------------------------------------------------------------
+
+-- The tables the terrain balance reads, loaded once per step. Chop is nil
+-- when Feature_Removes is missing (then nothing counts as a chop feature),
+-- ValidTerrains nil when Feature_ValidTerrains is missing (then no plot with
+-- a feature has its terrain swapped). Food and Production are the bonus
+-- yields per resource index, for the trim's food and production guard.
+local function LoadTerraformData()
+  local data = {
+    Chop = nil, ChopRank = {}, Forest = nil, Jungle = nil, ValidTerrains = nil, SwapTo = {},
+    TerrainName = {}, FeatureName = {}, ResourceName = {}, Bonus = {}, Food = {}, Production = {}
+  };
+  for row in GameInfo.Terrains() do
+    data.TerrainName[row.Index] = row.TerrainType;
+  end
+  for row in GameInfo.Features() do
+    data.FeatureName[row.Index] = row.FeatureType;
+  end
+  for row in GameInfo.Resources() do
+    data.ResourceName[row.Index] = row.ResourceType;
+    if row.ResourceClassType == "RESOURCECLASS_BONUS" then
+      data.Bonus[row.Index] = true;
+    end
+  end
+  local forest = GameInfo.Features["FEATURE_FOREST"];
+  if forest ~= nil then
+    data.Forest = forest.Index;
+  end
+  local jungle = GameInfo.Features["FEATURE_JUNGLE"];
+  if jungle ~= nil then
+    data.Jungle = jungle.Index;
+  end
+  if GameInfo.Feature_Removes ~= nil then
+    data.Chop = {};
+    for row in GameInfo.Feature_Removes() do
+      local feature = GameInfo.Features[row.FeatureType];
+      if feature ~= nil then
+        data.Chop[feature.Index] = true;
+        data.ChopRank[feature.Index] = CHOP_REMOVAL_RANKS[row.FeatureType] or 3;
+      end
+    end
+  end
+  if GameInfo.Feature_ValidTerrains ~= nil then
+    data.ValidTerrains = {};
+    for row in GameInfo.Feature_ValidTerrains() do
+      local feature = GameInfo.Features[row.FeatureType];
+      local terrain = GameInfo.Terrains[row.TerrainType];
+      if feature ~= nil and terrain ~= nil then
+        data.ValidTerrains[feature.Index] = data.ValidTerrains[feature.Index] or {};
+        data.ValidTerrains[feature.Index][terrain.Index] = true;
+      end
+    end
+  end
+  for swapNumber = 1, #TERRAIN_SWAPS do
+    local from = GameInfo.Terrains[TERRAIN_SWAPS[swapNumber].From];
+    local to = GameInfo.Terrains[TERRAIN_SWAPS[swapNumber].To];
+    if from ~= nil and to ~= nil then
+      data.SwapTo[from.Index] = to.Index;
+    end
+  end
+  if GameInfo.Resource_YieldChanges ~= nil then
+    for row in GameInfo.Resource_YieldChanges() do
+      local resource = GameInfo.Resources[row.ResourceType];
+      if resource ~= nil then
+        if row.YieldType == "YIELD_FOOD" then
+          data.Food[resource.Index] = (data.Food[resource.Index] or 0) + row.YieldChange;
+        elseif row.YieldType == "YIELD_PRODUCTION" then
+          data.Production[resource.Index] = (data.Production[resource.Index] or 0) + row.YieldChange;
+        end
+      end
+    end
+  end
+  return data;
+end
+
+-- The type name for the log; "-" for none.
+local function TypeName(names, index)
+  if index == nil or index < 0 then
+    return "-";
+  end
+  return names[index] or tostring(index);
+end
+
+-- What the terrain balance must leave alone for this start's civilization:
+-- its StartBias features, terrains and resources, and the terrains its
+-- ability scores (CIV_SCORE_BONUSES). Sets keyed by database index, cached
+-- on the start record.
+local function BiasProtection(startRecord)
+  if startRecord.Protection ~= nil then
+    return startRecord.Protection;
+  end
+  local protection = { Features = {}, Terrains = {}, Resources = {} };
+  local civType = nil;
+  if PlayerConfigurations ~= nil and PlayerConfigurations[startRecord.PlayerID] ~= nil then
+    civType = PlayerConfigurations[startRecord.PlayerID]:GetCivilizationTypeName();
+  end
+  if civType ~= nil then
+    -- Only the tiers the start-bias module enforces are protected: tiers 1
+    -- and 2, and the civilization's strongest tier when it has neither (a
+    -- weaker catch-all row, such as Maya's tier-3 terrains, never counts).
+    local strongest = nil;
+    local biasTables = { GameInfo.StartBiasTerrains, GameInfo.StartBiasFeatures,
+      GameInfo.StartBiasResources, GameInfo.StartBiasRivers };
+    for t = 1, #biasTables do
+      if biasTables[t] ~= nil then
+        for row in biasTables[t]() do
+          local tier = tonumber(row.Tier);
+          if row.CivilizationType == civType and tier ~= nil and (strongest == nil or tier < strongest) then
+            strongest = tier;
+          end
+        end
+      end
+    end
+    local function Counts(row)
+      local tier = tonumber(row.Tier);
+      return tier == nil or tier <= 2 or tier == strongest;
+    end
+    local function Collect(biasTable, column, infoTable, into)
+      if biasTable == nil or infoTable == nil then
+        return;
+      end
+      for row in biasTable() do
+        if row.CivilizationType == civType and row[column] ~= nil and Counts(row) then
+          local target = infoTable[row[column]];
+          if target ~= nil then
+            into[target.Index] = true;
+          end
+        end
+      end
+    end
+    Collect(GameInfo.StartBiasFeatures, "FeatureType", GameInfo.Features, protection.Features);
+    Collect(GameInfo.StartBiasTerrains, "TerrainType", GameInfo.Terrains, protection.Terrains);
+    Collect(GameInfo.StartBiasResources, "ResourceType", GameInfo.Resources, protection.Resources);
+    local bonus = CIV_SCORE_BONUSES[civType];
+    if bonus ~= nil then
+      for terrainType, _ in pairs(bonus.Terrains) do
+        local row = GameInfo.Terrains[terrainType];
+        if row ~= nil then
+          protection.Terrains[row.Index] = true;
+        end
+      end
+    end
+  end
+  startRecord.Protection = protection;
+  return protection;
+end
+
+-- The median of a list of integers: the middle value, or for an even count
+-- the two middle values' mean rounded up.
+local function MedianOf(values)
+  local sorted = {};
+  for n = 1, #values do
+    sorted[n] = values[n];
+  end
+  table.sort(sorted);
+  local count = #sorted;
+  if count == 0 then
+    return nil;
+  end
+  if count % 2 == 1 then
+    return sorted[math.floor((count + 1) / 2)];
+  end
+  local half = math.floor(count / 2);
+  return math.floor((sorted[half] + sorted[half + 1] + 1) / 2);
+end
+
+-- Chop features one to CHOP_RADIUS tiles from the start.
+local function ChopCount(startRecord, chop)
+  local count = 0;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    if entry.Distance >= 1 and entry.Distance <= CHOP_RADIUS then
+      local featureIndex = entry.Plot:GetFeatureType();
+      if featureIndex ~= nil and featureIndex >= 0 and chop[featureIndex] == true then
+        count = count + 1;
+      end
+    end
+  end
+  return count;
+end
+
+-- The feature a plot had before the terrain balance changed it. The
+-- rainforest rule reads neighbours this way, so one start's changes never
+-- steer another start's picks.
+local function OriginalFeature(state, plot)
+  local original = state.OriginalFeature[plot:GetIndex()];
+  if original ~= nil then
+    return original;
+  end
+  return plot:GetFeatureType();
+end
+
+local function NextToOriginalFeature(state, plot, featureIndex)
+  for direction = 0, 5 do
+    local other = Map.GetAdjacentPlot(plot:GetX(), plot:GetY(), direction);
+    if other ~= nil and OriginalFeature(state, other) == featureIndex then
+      return true;
+    end
+  end
+  return false;
+end
+
+-- A land plot the balance may change: passable, no natural wonder, no
+-- start, no resource, and farther than TERRAFORM_ISOLATION from every other
+-- start.
+local function OpenTerraformPlot(entry, startRecord, reservedStartPlots, ownerStarts)
+  local plot = entry.Plot;
+  return reservedStartPlots[entry.PlotIndex] ~= true
+    and not plot:IsWater()
+    and not plot:IsImpassable()
+    and not plot:IsNaturalWonder()
+    and plot:GetResourceCount() == 0
+    and IsCloserThanOthers(entry.PlotIndex, math.max(entry.Distance, TERRAFORM_ISOLATION), startRecord.PlotIndex, ownerStarts);
+end
+
+-- The woods or rainforest a plot without a feature may take: rainforest
+-- when a neighbour had rainforest and the plot can have it, else woods when
+-- it can have them, else nil. Only chop features count.
+local function ChopFeatureFor(state, data, plot)
+  if data.Jungle ~= nil and data.Chop[data.Jungle] == true
+    and NextToOriginalFeature(state, plot, data.Jungle)
+    and TerrainBuilder.CanHaveFeature(plot, data.Jungle) then
+    return data.Jungle;
+  end
+  if data.Forest ~= nil and data.Chop[data.Forest] == true
+    and TerrainBuilder.CanHaveFeature(plot, data.Forest) then
+    return data.Forest;
+  end
+  return nil;
+end
+
+-- Sets a plot's feature (-1 removes it) and reads it back; true when it
+-- took. The plot's feature before the balance is kept for the rainforest
+-- rule.
+local function ChangeFeature(state, plot, featureIndex)
+  local plotIndex = plot:GetIndex();
+  if state.OriginalFeature[plotIndex] == nil then
+    state.OriginalFeature[plotIndex] = plot:GetFeatureType();
+  end
+  TerrainBuilder.SetFeatureType(plot, featureIndex);
+  return plot:GetFeatureType() == featureIndex;
+end
+
+-- Swaps a plot's terrain and reads it back; true when the new terrain took
+-- and the plot kept its feature. Otherwise the old terrain and feature are
+-- set again, so a refused swap leaves the plot as it was where the game
+-- allows.
+local function ChangeTerrain(state, plot, terrainIndex)
+  local plotIndex = plot:GetIndex();
+  local oldTerrain = plot:GetTerrainType();
+  local oldFeature = plot:GetFeatureType();
+  if state.OriginalFeature[plotIndex] == nil then
+    state.OriginalFeature[plotIndex] = oldFeature;
+  end
+  TerrainBuilder.SetTerrainType(plot, terrainIndex);
+  if plot:GetTerrainType() == terrainIndex and plot:GetFeatureType() == oldFeature then
+    return true;
+  end
+  if plot:GetTerrainType() ~= oldTerrain then
+    TerrainBuilder.SetTerrainType(plot, oldTerrain);
+  end
+  if plot:GetFeatureType() ~= oldFeature then
+    TerrainBuilder.SetFeatureType(plot, oldFeature);
+  end
+  return false;
+end
+
+-- Failed changes are kept per plot and per layer (feature, terrain,
+-- resource), so a plot the game refused once is not tried again.
+local TERRAFORM_LAYERS = {
+  chop_add = "f", chop_remove = "f", yield_feature = "f", trim_feature = "f",
+  terrain = "t", trim_resource = "r"
+};
+
+local function TerraformRefused(state, kind, plotIndex)
+  return state.Failed[TERRAFORM_LAYERS[kind] .. ":" .. tostring(plotIndex)] == true;
+end
+
+-- Logs a change and appends it to state.Changes as { Kind, PlotIndex,
+-- NewIndex } (the kind's code and the new type index, -1 for a removal).
+local function RecordTerraform(state, startRecord, kind, pick, fromName, toName, gain, newIndex)
+  state.Changes[#state.Changes + 1] = {
+    Kind = TERRAFORM_KIND_CODES[kind], PlotIndex = pick.PlotIndex, NewIndex = newIndex
+  };
+  print(
+    "RBS_TERRAFORM player=" .. tostring(startRecord.PlayerID)
+    .. " start=" .. tostring(startRecord.PlotIndex)
+    .. " kind=" .. kind
+    .. " plot=" .. tostring(pick.PlotIndex)
+    .. " distance=" .. tostring(pick.Distance)
+    .. " from=" .. fromName
+    .. " to=" .. toName
+    .. " gain=" .. tostring(gain)
+  );
+end
+
+local function RecordTerraformFailure(state, startRecord, kind, pick, expectedName, actualName)
+  state.Failed[TERRAFORM_LAYERS[kind] .. ":" .. tostring(pick.PlotIndex)] = true;
+  print(
+    "RBS_TERRAFORM_FAILED player=" .. tostring(startRecord.PlayerID)
+    .. " start=" .. tostring(startRecord.PlotIndex)
+    .. " kind=" .. kind
+    .. " plot=" .. tostring(pick.PlotIndex)
+    .. " expected=" .. expectedName
+    .. " actual=" .. actualName
+  );
+end
+
+-- The plot to add a chop feature to: CHOP_MIN_DISTANCE to CHOP_RADIUS out,
+-- no feature, open (OpenTerraformPlot), and a feature it can take
+-- (ChopFeatureFor); the farthest first, then the seed-derived key, then the
+-- plot index.
+local function FindChopAddition(state, data, startRecord, reservedStartPlots, ownerStarts, seed)
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local distance = entry.Distance;
+    if distance >= CHOP_MIN_DISTANCE and distance <= CHOP_RADIUS
+      and (best == nil or distance >= best.Distance)
+      and not TerraformRefused(state, "chop_add", entry.PlotIndex)
+      and entry.Plot:GetFeatureType() < 0
+      and OpenTerraformPlot(entry, startRecord, reservedStartPlots, ownerStarts) then
+      local featureIndex = ChopFeatureFor(state, data, entry.Plot);
+      if featureIndex ~= nil then
+        local key = GetTieBreakKey(seed, startRecord.PlotIndex, CHOP_ADD_KEY_OFFSET + featureIndex, entry.PlotIndex);
+        local better = best == nil
+          or distance > best.Distance
+          or key < best.Key
+          or (key == best.Key and entry.PlotIndex < best.PlotIndex);
+        if better then
+          best = { Plot = entry.Plot, PlotIndex = entry.PlotIndex, Distance = distance, Feature = featureIndex, Key = key };
+        end
+      end
+    end
+  end
+  return best;
+end
+
+-- The chop feature to remove: CHOP_MIN_DISTANCE to CHOP_RADIUS out, on a
+-- plot with no resource (a resource may need its feature) and no natural
+-- wonder, never a feature of the civilization's start bias, farther than
+-- TERRAFORM_ISOLATION from every other start; marsh, then rainforest, then
+-- woods, the farthest first, then the seed-derived key, then the plot index.
+local function FindChopRemoval(state, data, startRecord, protection, reservedStartPlots, ownerStarts, seed)
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local distance = entry.Distance;
+    local plot = entry.Plot;
+    local featureIndex = plot:GetFeatureType();
+    if distance >= CHOP_MIN_DISTANCE and distance <= CHOP_RADIUS
+      and featureIndex ~= nil and featureIndex >= 0
+      and data.Chop[featureIndex] == true
+      and protection.Features[featureIndex] ~= true
+      and not TerraformRefused(state, "chop_remove", entry.PlotIndex)
+      and reservedStartPlots[entry.PlotIndex] ~= true
+      and plot:GetResourceCount() == 0
+      and not plot:IsNaturalWonder()
+      and IsCloserThanOthers(entry.PlotIndex, math.max(distance, TERRAFORM_ISOLATION), startRecord.PlotIndex, ownerStarts) then
+      local rank = data.ChopRank[featureIndex] or 3;
+      local key = GetTieBreakKey(seed, startRecord.PlotIndex, CHOP_REMOVE_KEY_OFFSET + featureIndex, entry.PlotIndex);
+      local better = best == nil
+        or rank < best.Rank
+        or (rank == best.Rank and distance > best.Distance)
+        or (rank == best.Rank and distance == best.Distance and key < best.Key)
+        or (rank == best.Rank and distance == best.Distance and key == best.Key and entry.PlotIndex < best.PlotIndex);
+      if better then
+        best = {
+          Plot = plot, PlotIndex = entry.PlotIndex, Distance = distance, Feature = featureIndex, Rank = rank, Key = key
+        };
+      end
+    end
+  end
+  return best;
+end
+
+-- Step 1 (when Chop). Land starts in plot-index order. The median is taken
+-- over every land start's count before any change; no change lies within
+-- TERRAFORM_ISOLATION of another start, so no start's changes alter another
+-- start's count. Each land start keeps its band (ChopLow, ChopHigh) for the
+-- yield step.
+local function BalanceChops(state, starts, reservedStartPlots, ownerStarts, seed)
+  if not state.Settings.Chop then
+    return;
+  end
+  local data = LoadTerraformData();
+  if data.Chop == nil then
+    print("RBS_CHOP_END median=-1 starts=0 changes=0 reason=NO_CHOP_FEATURES");
+    return;
+  end
+
+  local land = {};
+  local counts = {};
+  for startNumber = 1, #starts do
+    local startRecord = starts[startNumber];
+    if not startRecord.Plot:IsWater() then
+      land[#land + 1] = startRecord;
+      counts[#counts + 1] = ChopCount(startRecord, data.Chop);
+    end
+  end
+  if #land == 0 then
+    print("RBS_CHOP_END median=-1 starts=0 changes=0");
+    return;
+  end
+
+  local median = MedianOf(counts);
+  local settings = state.Settings;
+  local low = math.max(0, median - settings.ChopTolerance);
+  local high = median + settings.ChopTolerance;
+  local changesBefore = #state.Changes;
+
+  for landNumber = 1, #land do
+    local startRecord = land[landNumber];
+    startRecord.ChopLow = low;
+    startRecord.ChopHigh = high;
+    local protection = BiasProtection(startRecord);
+    local count = counts[landNumber];
+    local added = 0;
+    local removed = 0;
+
+    while count < low and added + removed < settings.ChopMaxChanges do
+      local pick = FindChopAddition(state, data, startRecord, reservedStartPlots, ownerStarts, seed);
+      if pick == nil then
+        break;
+      end
+      if ChangeFeature(state, pick.Plot, pick.Feature) then
+        added = added + 1;
+        RecordTerraform(state, startRecord, "chop_add", pick, "-", TypeName(data.FeatureName, pick.Feature), 1, pick.Feature);
+      else
+        RecordTerraformFailure(state, startRecord, "chop_add", pick,
+          TypeName(data.FeatureName, pick.Feature), TypeName(data.FeatureName, pick.Plot:GetFeatureType()));
+      end
+      count = ChopCount(startRecord, data.Chop);
+    end
+
+    while settings.ChopRemove and count > high and added + removed < settings.ChopMaxChanges do
+      local pick = FindChopRemoval(state, data, startRecord, protection, reservedStartPlots, ownerStarts, seed);
+      if pick == nil then
+        break;
+      end
+      if ChangeFeature(state, pick.Plot, -1) then
+        removed = removed + 1;
+        RecordTerraform(state, startRecord, "chop_remove", pick, TypeName(data.FeatureName, pick.Feature), "-", -1, -1);
+      else
+        RecordTerraformFailure(state, startRecord, "chop_remove", pick,
+          "-", TypeName(data.FeatureName, pick.Plot:GetFeatureType()));
+      end
+      count = ChopCount(startRecord, data.Chop);
+    end
+
+    -- in_band, or why not: the change cap was spent (cap) or no plot was
+    -- left (no_plot); above for a start over the band where nothing is
+    -- removed (ChopRemove off).
+    local status = "in_band";
+    if count > high and not settings.ChopRemove then
+      status = "above";
+    elseif count < low or count > high then
+      status = (added + removed >= settings.ChopMaxChanges) and "cap" or "no_plot";
+    end
+    print(
+      "RBS_CHOP_START player=" .. tostring(startRecord.PlayerID)
+      .. " start=" .. tostring(startRecord.PlotIndex)
+      .. " count_before=" .. tostring(counts[landNumber])
+      .. " count_after=" .. tostring(count)
+      .. " median=" .. tostring(median)
+      .. " low=" .. tostring(low)
+      .. " high=" .. tostring(high)
+      .. " added=" .. tostring(added)
+      .. " removed=" .. tostring(removed)
+      .. " status=" .. status
+    );
+  end
+
+  print(
+    "RBS_CHOP_END median=" .. tostring(median)
+    .. " starts=" .. tostring(#land)
+    .. " changes=" .. tostring(#state.Changes - changesBefore)
+  );
+end
+
+-- Verbose only, when the terrain balance does not run: each land start's
+-- chop count and the median. Prints only.
+local function LogChops(starts)
+  local data = LoadTerraformData();
+  if data.Chop == nil then
+    return;
+  end
+  local counts = {};
+  for startNumber = 1, #starts do
+    local startRecord = starts[startNumber];
+    if not startRecord.Plot:IsWater() then
+      local count = ChopCount(startRecord, data.Chop);
+      counts[#counts + 1] = count;
+      print(
+        "RBS_CHOP_START player=" .. tostring(startRecord.PlayerID)
+        .. " start=" .. tostring(startRecord.PlotIndex)
+        .. " count_before=" .. tostring(count)
+        .. " mode=log"
+      );
+    end
+  end
+  print(
+    "RBS_CHOP_END median=" .. tostring(MedianOf(counts) or -1)
+    .. " starts=" .. tostring(#counts)
+    .. " changes=0 mode=log"
+  );
+end
+
+-- The ability's extra yield on a terrain at this distance (StartScore's
+-- civilization bonus).
+local function CivBonusAt(startRecord, terrainIndex, distance)
+  local civBonus = startRecord.CivScoreBonus;
+  if civBonus and distance <= civBonus.MaxDistance then
+    return civBonus.ByIndex[terrainIndex] or 0;
+  end
+  return 0;
+end
+
+-- The lift's woods or rainforest: one to YIELD_CHANGE_DISTANCE out, no
+-- feature, open (OpenTerraformPlot), woods or (beside rainforest)
+-- rainforest that the plot can have, only while the start's chop count
+-- stays within its band. The largest score gain first, then the
+-- seed-derived key, the plot index and the feature index.
+local function FindYieldFeature(state, data, yields, startRecord, reservedStartPlots, ownerStarts, seed)
+  if data.Chop == nil or startRecord.ChopHigh == nil then
+    return nil;
+  end
+  local chopCount = ChopCount(startRecord, data.Chop);
+  local options = {};
+  if data.Forest ~= nil then
+    options[#options + 1] = data.Forest;
+  end
+  if data.Jungle ~= nil then
+    options[#options + 1] = data.Jungle;
+  end
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local distance = entry.Distance;
+    local weight = ScoreWeight(distance);
+    if distance >= 1 and distance <= YIELD_CHANGE_DISTANCE and weight > 0
+      and not TerraformRefused(state, "yield_feature", entry.PlotIndex)
+      and entry.Plot:GetFeatureType() < 0
+      and OpenTerraformPlot(entry, startRecord, reservedStartPlots, ownerStarts) then
+      for optionNumber = 1, #options do
+        local featureIndex = options[optionNumber];
+        local gain = weight * (yields.Feature[featureIndex] or 0);
+        local chopAfter = chopCount + ((data.Chop[featureIndex] == true) and 1 or 0);
+        if gain > 0 and chopAfter <= startRecord.ChopHigh and (best == nil or gain >= best.Gain) then
+          local key = GetTieBreakKey(seed, startRecord.PlotIndex, YIELD_FEATURE_KEY_OFFSET + featureIndex, entry.PlotIndex);
+          local better = best == nil
+            or gain > best.Gain
+            or key < best.Key
+            or (key == best.Key and entry.PlotIndex < best.PlotIndex)
+            or (key == best.Key and entry.PlotIndex == best.PlotIndex and featureIndex < best.Feature);
+          if better
+            and (featureIndex ~= data.Jungle or NextToOriginalFeature(state, entry.Plot, data.Jungle))
+            and TerrainBuilder.CanHaveFeature(entry.Plot, featureIndex) then
+            best = {
+              Plot = entry.Plot, PlotIndex = entry.PlotIndex, Distance = distance, Feature = featureIndex,
+              Gain = gain, Key = key
+            };
+          end
+        end
+      end
+    end
+  end
+  return best;
+end
+
+-- The last resort: a terrain swap (TERRAIN_SWAPS) one to
+-- YIELD_CHANGE_DISTANCE out on an open plot (OpenTerraformPlot), never of a
+-- terrain the civilization's bias or ability uses, and on a plot with a
+-- feature only when the feature is valid on the new terrain
+-- (Feature_ValidTerrains). The largest score gain first, then the
+-- seed-derived key, then the plot index.
+local function FindTerrainSwap(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed)
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local distance = entry.Distance;
+    local weight = ScoreWeight(distance);
+    if distance >= 1 and distance <= YIELD_CHANGE_DISTANCE and weight > 0
+      and not TerraformRefused(state, "terrain", entry.PlotIndex) then
+      local plot = entry.Plot;
+      local oldTerrain = plot:GetTerrainType();
+      local newTerrain = data.SwapTo[oldTerrain];
+      if newTerrain ~= nil and protection.Terrains[oldTerrain] ~= true then
+        local featureIndex = plot:GetFeatureType();
+        local featureKept = featureIndex == nil or featureIndex < 0
+          or (data.ValidTerrains ~= nil and data.ValidTerrains[featureIndex] ~= nil
+            and data.ValidTerrains[featureIndex][newTerrain] == true);
+        local gain = weight * ((yields.Terrain[newTerrain] or 0) - (yields.Terrain[oldTerrain] or 0)
+          + CivBonusAt(startRecord, newTerrain, distance) - CivBonusAt(startRecord, oldTerrain, distance));
+        if featureKept and gain > 0 and (best == nil or gain >= best.Gain)
+          and OpenTerraformPlot(entry, startRecord, reservedStartPlots, ownerStarts) then
+          local key = GetTieBreakKey(seed, startRecord.PlotIndex, TERRAIN_SWAP_KEY_OFFSET + newTerrain, entry.PlotIndex);
+          local better = best == nil
+            or gain > best.Gain
+            or key < best.Key
+            or (key == best.Key and entry.PlotIndex < best.PlotIndex);
+          if better then
+            best = {
+              Plot = plot, PlotIndex = entry.PlotIndex, Distance = distance, From = oldTerrain, To = newTerrain,
+              Gain = gain, Key = key
+            };
+          end
+        end
+      end
+    end
+  end
+  return best;
+end
+
+-- Bonus resources one to two tiles out that give food, and that give
+-- production (the trim keeps at least one of each where there was one).
+local function BonusYieldCounts(startRecord, data)
+  local food = 0;
+  local production = 0;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    if entry.Distance >= 1 and entry.Distance <= 2 and entry.Plot:GetResourceCount() > 0 then
+      local resourceIndex = entry.Plot:GetResourceType();
+      if data.Bonus[resourceIndex] == true then
+        if (data.Food[resourceIndex] or 0) > 0 then
+          food = food + 1;
+        end
+        if (data.Production[resourceIndex] or 0) > 0 then
+          production = production + 1;
+        end
+      end
+    end
+  end
+  return food, production;
+end
+
+-- The trim's bonus resource: TRIM_DISTANCE out (never next to the start),
+-- a bonus resource (never a luxury or strategic) that is not one of the
+-- civilization's bias resources, not the last food or the last production
+-- bonus within two tiles, on a plot farther than TERRAFORM_ISOLATION from
+-- every other start. The largest score loss first, then the seed-derived
+-- key, then the plot index.
+local function FindTrimResource(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed)
+  local food, production = BonusYieldCounts(startRecord, data);
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local plot = entry.Plot;
+    if entry.Distance == TRIM_DISTANCE and plot:GetResourceCount() > 0
+      and not TerraformRefused(state, "trim_resource", entry.PlotIndex) then
+      local resourceIndex = plot:GetResourceType();
+      local loss = ScoreWeight(entry.Distance) * (yields.Resource[resourceIndex] or 0);
+      if data.Bonus[resourceIndex] == true
+        and protection.Resources[resourceIndex] ~= true
+        and loss > 0
+        and not ((data.Food[resourceIndex] or 0) > 0 and food <= 1)
+        and not ((data.Production[resourceIndex] or 0) > 0 and production <= 1)
+        and reservedStartPlots[entry.PlotIndex] ~= true
+        and not plot:IsNaturalWonder()
+        and IsCloserThanOthers(entry.PlotIndex, math.max(entry.Distance, TERRAFORM_ISOLATION), startRecord.PlotIndex, ownerStarts) then
+        local key = GetTieBreakKey(seed, startRecord.PlotIndex, TRIM_RESOURCE_KEY_OFFSET + resourceIndex, entry.PlotIndex);
+        local better = best == nil
+          or loss > best.Loss
+          or (loss == best.Loss and key < best.Key)
+          or (loss == best.Loss and key == best.Key and entry.PlotIndex < best.PlotIndex);
+        if better then
+          best = {
+            Plot = plot, PlotIndex = entry.PlotIndex, Distance = entry.Distance, Resource = resourceIndex,
+            Loss = loss, Key = key
+          };
+        end
+      end
+    end
+  end
+  return best;
+end
+
+-- The trim's woods or rainforest: TRIM_DISTANCE out, no resource, no
+-- natural wonder, not a feature of the civilization's bias, only while the
+-- start's chop count stays within its band, farther than
+-- TERRAFORM_ISOLATION from every other start. The largest score loss first,
+-- then the seed-derived key, then the plot index.
+local function FindTrimFeature(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed)
+  if data.Chop == nil or startRecord.ChopLow == nil then
+    return nil;
+  end
+  local chopCount = ChopCount(startRecord, data.Chop);
+  local best = nil;
+  local nearby = startRecord.Nearby;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local plot = entry.Plot;
+    local featureIndex = plot:GetFeatureType();
+    if entry.Distance == TRIM_DISTANCE
+      and featureIndex ~= nil and featureIndex >= 0
+      and (featureIndex == data.Forest or featureIndex == data.Jungle)
+      and protection.Features[featureIndex] ~= true
+      and not TerraformRefused(state, "trim_feature", entry.PlotIndex) then
+      local loss = ScoreWeight(entry.Distance) * (yields.Feature[featureIndex] or 0);
+      local chopAfter = chopCount - ((data.Chop[featureIndex] == true) and 1 or 0);
+      if loss > 0 and chopAfter >= startRecord.ChopLow
+        and plot:GetResourceCount() == 0
+        and reservedStartPlots[entry.PlotIndex] ~= true
+        and not plot:IsNaturalWonder()
+        and IsCloserThanOthers(entry.PlotIndex, math.max(entry.Distance, TERRAFORM_ISOLATION), startRecord.PlotIndex, ownerStarts) then
+        local key = GetTieBreakKey(seed, startRecord.PlotIndex, TRIM_FEATURE_KEY_OFFSET + featureIndex, entry.PlotIndex);
+        local better = best == nil
+          or loss > best.Loss
+          or (loss == best.Loss and key < best.Key)
+          or (loss == best.Loss and key == best.Key and entry.PlotIndex < best.PlotIndex);
+        if better then
+          best = {
+            Plot = plot, PlotIndex = entry.PlotIndex, Distance = entry.Distance, Feature = featureIndex,
+            Loss = loss, Key = key
+          };
+        end
+      end
+    end
+  end
+  return best;
+end
+
+-- Step 2, the bonus evening where the terrain balance runs: land starts
+-- from the lowest score up, scored after the chop step; the target is the
+-- median score (Target "median"; any other value: the average rounded up,
+-- as the average mode). Each rung of the lift is tried only when the rungs
+-- before it have nothing left: a bonus resource (FindBonusPair, kept out of
+-- every other start's chops), woods or rainforest (FindYieldFeature, when
+-- YieldFeatures), a terrain swap (FindTerrainSwap, when TerrainSwaps).
+-- Then, when Trim, a start above target + TrimMargin is trimmed: a bonus
+-- resource (FindTrimResource), else woods or rainforest (FindTrimFeature),
+-- the largest loss first, until it is no longer above. Bonus placements go
+-- to placements as in the average mode; every other change to state.Changes.
+local function EvenBonusToMedian(state, starts, reservedStartPlots, ownerStarts, seed, placements)
+  local settings = state.Settings;
+  local yields = LoadBonusYields();
+  if yields == nil then
+    print("RBS_BONUS_END target=-1 starts=0 raised=0 added=0 reason=NO_YIELD_TABLES mode=" .. tostring(settings.Target));
+    return;
+  end
+  local data = LoadTerraformData();
+
+  local land, total = LandStartsByScore(starts, yields);
+  if #land == 0 then
+    print("RBS_BONUS_END target=-1 starts=0 raised=0 added=0 mode=" .. tostring(settings.Target));
+    return;
+  end
+  local target = math.floor((total + #land - 1) / #land);
+  if settings.Target == "median" then
+    local scores = {};
+    for landNumber = 1, #land do
+      scores[landNumber] = land[landNumber].Score;
+    end
+    target = MedianOf(scores);
+  end
+
+  local raised = 0;
+  for landNumber = 1, #land do
+    local startRecord = land[landNumber].Record;
+    local score = land[landNumber].Score;
+    local protection = BiasProtection(startRecord);
+    local added = 0;
+    local features = 0;
+    local terrains = 0;
+    local trimmed = 0;
+    local failedPairs = {};
+
+    while added + features + terrains < settings.YieldMaxChanges and score < target do
+      local pair = nil;
+      if added < settings.BonusMax then
+        pair = FindBonusPair(startRecord, yields, reservedStartPlots, ownerStarts, seed, failedPairs);
+      end
+      if pair ~= nil then
+        if PlaceBonusPair(startRecord, pair, failedPairs, placements) then
+          added = added + 1;
+        end
+      else
+        local pick = nil;
+        if settings.YieldFeatures then
+          pick = FindYieldFeature(state, data, yields, startRecord, reservedStartPlots, ownerStarts, seed);
+        end
+        if pick ~= nil then
+          if ChangeFeature(state, pick.Plot, pick.Feature) then
+            features = features + 1;
+            RecordTerraform(state, startRecord, "yield_feature", pick, "-",
+              TypeName(data.FeatureName, pick.Feature), pick.Gain, pick.Feature);
+          else
+            RecordTerraformFailure(state, startRecord, "yield_feature", pick,
+              TypeName(data.FeatureName, pick.Feature), TypeName(data.FeatureName, pick.Plot:GetFeatureType()));
+          end
+        else
+          local swap = nil;
+          if settings.TerrainSwaps then
+            swap = FindTerrainSwap(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed);
+          end
+          if swap == nil then
+            break;
+          end
+          if ChangeTerrain(state, swap.Plot, swap.To) then
+            terrains = terrains + 1;
+            RecordTerraform(state, startRecord, "terrain", swap, TypeName(data.TerrainName, swap.From),
+              TypeName(data.TerrainName, swap.To), swap.Gain, swap.To);
+          else
+            RecordTerraformFailure(state, startRecord, "terrain", swap,
+              TypeName(data.TerrainName, swap.To), TypeName(data.TerrainName, swap.Plot:GetTerrainType()));
+          end
+        end
+      end
+      -- Read back from the map, so a refused change counts as it stands.
+      score = StartScore(startRecord, yields);
+    end
+
+    while settings.Trim and trimmed < settings.TrimMax and score > target + settings.TrimMargin do
+      local cut = FindTrimResource(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed);
+      if cut ~= nil then
+        ResourceBuilder.SetResourceType(cut.Plot, -1);
+        local leftResourceIndex = cut.Plot:GetResourceType();
+        if leftResourceIndex ~= -1 then
+          RecordTerraformFailure(state, startRecord, "trim_resource", cut, "-", TypeName(data.ResourceName, leftResourceIndex));
+        else
+          trimmed = trimmed + 1;
+          RecordTerraform(state, startRecord, "trim_resource", cut, TypeName(data.ResourceName, cut.Resource), "-", -cut.Loss, -1);
+        end
+      else
+        local feature = FindTrimFeature(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed);
+        if feature == nil then
+          break;
+        end
+        if ChangeFeature(state, feature.Plot, -1) then
+          trimmed = trimmed + 1;
+          RecordTerraform(state, startRecord, "trim_feature", feature, TypeName(data.FeatureName, feature.Feature), "-", -feature.Loss, -1);
+        else
+          RecordTerraformFailure(state, startRecord, "trim_feature", feature, "-", TypeName(data.FeatureName, feature.Plot:GetFeatureType()));
+        end
+      end
+      score = StartScore(startRecord, yields);
+    end
+
+    if added + features + terrains > 0 then
+      raised = raised + 1;
+    end
+    print(
+      "RBS_BONUS_START player=" .. tostring(startRecord.PlayerID)
+      .. " start=" .. tostring(startRecord.PlotIndex)
+      .. " score_before=" .. tostring(land[landNumber].Score)
+      .. " score_after=" .. tostring(score)
+      .. " target=" .. tostring(target)
+      .. " added=" .. tostring(added)
+      .. " mode=" .. tostring(settings.Target)
+      .. " features=" .. tostring(features)
+      .. " terrain=" .. tostring(terrains)
+      .. " trimmed=" .. tostring(trimmed)
+    );
+  end
+
+  print(
+    "RBS_BONUS_END target=" .. tostring(target)
+    .. " starts=" .. tostring(#land)
+    .. " raised=" .. tostring(raised)
+    .. " added=" .. tostring(#placements)
+    .. " mode=" .. tostring(settings.Target)
   );
 end
 
@@ -1363,7 +2344,7 @@ local function LogLuxuries(starts)
   );
 end
 
-local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts, luxuryChanges, bonusPlacements)
+local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts, luxuryChanges, bonusPlacements, terraformChanges)
   local checksum = 17;
 
   for startNumber = 1, #starts do
@@ -1423,6 +2404,11 @@ local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ow
   if RoseBetterStarts.LargerPangaea == true then
     checksum = AddChecksum(checksum, 1);
   end
+  local legendaryField = "";
+  if RoseBetterStarts.LegendaryChecksum ~= nil then
+    checksum = AddChecksum(checksum, RoseBetterStarts.LegendaryChecksum);
+    legendaryField = " legendary=" .. tostring(RoseBetterStarts.LegendaryAdded or 0);
+  end
   -- Change order, which the luxury pass fixes.
   local luxuryField = "";
   if luxuryChanges ~= nil then
@@ -1453,6 +2439,17 @@ local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ow
     end
     bonusField = " bonus=" .. tostring(#bonusPlacements);
   end
+  -- Change order, which the terrain balance fixes.
+  local terraformField = "";
+  if terraformChanges ~= nil then
+    for changeNumber = 1, #terraformChanges do
+      local change = terraformChanges[changeNumber];
+      checksum = AddChecksum(checksum, change.Kind);
+      checksum = AddChecksum(checksum, change.PlotIndex + 1);
+      checksum = AddChecksum(checksum, change.NewIndex + 1);
+    end
+    terraformField = " terraform=" .. tostring(#terraformChanges);
+  end
 
   print(
     "RBS_FINGERPRINT version=" .. tostring(VERSION)
@@ -1473,6 +2470,8 @@ local function PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ow
     .. " larger=" .. tostring(RoseBetterStarts.LargerPangaea == true and 1 or 0)
     .. luxuryField
     .. bonusField
+    .. legendaryField
+    .. terraformField
     .. " checksum=" .. tostring(checksum)
   );
 end
@@ -1549,10 +2548,36 @@ function RoseBetterStarts.NormalizeMajorStrategics()
     end
   end
 
+  -- The terrain balance's chop step, where this Start Position setting's
+  -- entry is enabled; its yield step replaces the bonus evening's average
+  -- below.
+  local terraform = nil;
+  local settings = nil;
+  if RoseBetterStarts.StartConfig ~= nil then
+    settings = TERRAIN_BALANCE_SETTINGS[RoseBetterStarts.StartConfig];
+  end
+  if TERRAIN_BALANCE and settings ~= nil and settings.Enabled == true then
+    terraform = { Changes = {}, OriginalFeature = {}, Failed = {}, Settings = settings };
+    local okChop, chopError = pcall(BalanceChops, terraform, starts, reservedStartPlots, ownerStarts, seed);
+    if not okChop then
+      print("RBS_CHOP_ERROR changes=" .. tostring(#terraform.Changes) .. " error=" .. tostring(chopError));
+    end
+  elseif RBS_VERBOSE_LOGS then
+    local okChopLog, chopLogError = pcall(LogChops, starts);
+    if not okChopLog then
+      print("RBS_CHOP_ERROR changes=0 error=" .. tostring(chopLogError));
+    end
+  end
+
   local bonusPlacements = nil;
   if BONUS_EVENING then
     bonusPlacements = {};
-    local okBonus, bonusError = pcall(EvenBonusResources, starts, reservedStartPlots, ownerStarts, seed, bonusPlacements);
+    local okBonus, bonusError;
+    if terraform ~= nil then
+      okBonus, bonusError = pcall(EvenBonusToMedian, terraform, starts, reservedStartPlots, ownerStarts, seed, bonusPlacements);
+    else
+      okBonus, bonusError = pcall(EvenBonusResources, starts, reservedStartPlots, ownerStarts, seed, bonusPlacements);
+    end
     if not okBonus then
       print("RBS_BONUS_ERROR added=" .. tostring(#bonusPlacements) .. " error=" .. tostring(bonusError));
     end
@@ -1565,7 +2590,8 @@ function RoseBetterStarts.NormalizeMajorStrategics()
     end
   end
 
-  PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts, luxuryChanges, bonusPlacements);
+  PrintFingerprint(starts, skippedOceanStarts, unsatisfiedCount, ownerStarts, luxuryChanges, bonusPlacements,
+    terraform ~= nil and terraform.Changes or nil);
 end
 
 function RoseBetterStarts.Install(baseMapFile)
@@ -1592,6 +2618,16 @@ function RoseBetterStarts.Install(baseMapFile)
     -- Set again by this generation's placement, if it runs.
     RoseBetterStarts.BiasChecksum = nil;
     RoseBetterStarts.MinorChecksum = nil;
+    RoseBetterStarts.LegendaryChecksum = nil;
+    RoseBetterStarts.LegendaryAdded = nil;
+    RoseBetterStarts.LegendaryLuxuryAllowance = nil;
+    -- The Start Position setting, read as the stock script reads it
+    -- (args.START_CONFIG, Standard when absent); its entry in
+    -- TERRAIN_BALANCE_SETTINGS decides whether the terrain balance runs.
+    RoseBetterStarts.StartConfig = 2;
+    if args ~= nil and args.START_CONFIG ~= nil then
+      RoseBetterStarts.StartConfig = args.START_CONFIG;
+    end
     if #spectators > 0 then
       local okInstall, restoreOrError, before, after = pcall(InstallSpectatorFilter, spectators);
       local applied = false;
