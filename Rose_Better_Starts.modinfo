@@ -43,8 +43,23 @@
         <LoadOrder>1000</LoadOrder>
       </Properties>
       <File>Maps/RBS_StartNormalizer.lua</File>
+      <File>Maps/RBS_Common.lua</File>
+      <File>Maps/RBS_Spectators.lua</File>
+      <File>Maps/RBS_Strategics.lua</File>
+      <File>Maps/RBS_StartScore.lua</File>
+      <File>Maps/RBS_Luxuries.lua</File>
+      <File>Maps/RBS_TerrainBalance.lua</File>
+      <File>Maps/RBS_TerrainYields.lua</File>
       <File>Maps/RBS_StartBias.lua</File>
+      <File>Maps/RBS_BiasRules.lua</File>
+      <File>Maps/RBS_BiasPlan.lua</File>
+      <File>Maps/RBS_BiasPlacement.lua</File>
+      <File>Maps/RBS_TopUp.lua</File>
+      <File>Maps/RBS_Spreading.lua</File>
+      <File>Maps/RBS_CityStates.lua</File>
+      <File>Maps/RBS_LegendaryExtras.lua</File>
       <File>Maps/RBS_EqualRegions.lua</File>
+      <File>Maps/RBS_Mountains.lua</File>
       <File>Maps/RBS_LargerPangaea.lua</File>
       <File>Maps/RBS_Continents.lua</File>
       <File>Maps/RBS_Fractal.lua</File>
@@ -73,8 +88,23 @@
     <File>Configuration/RBS_Snowflake.sql</File>
     <File>Configuration/RBS_Text.xml</File>
     <File>Maps/RBS_StartNormalizer.lua</File>
+    <File>Maps/RBS_Common.lua</File>
+    <File>Maps/RBS_Spectators.lua</File>
+    <File>Maps/RBS_Strategics.lua</File>
+    <File>Maps/RBS_StartScore.lua</File>
+    <File>Maps/RBS_Luxuries.lua</File>
+    <File>Maps/RBS_TerrainBalance.lua</File>
+    <File>Maps/RBS_TerrainYields.lua</File>
     <File>Maps/RBS_StartBias.lua</File>
+    <File>Maps/RBS_BiasRules.lua</File>
+    <File>Maps/RBS_BiasPlan.lua</File>
+    <File>Maps/RBS_BiasPlacement.lua</File>
+    <File>Maps/RBS_TopUp.lua</File>
+    <File>Maps/RBS_Spreading.lua</File>
+    <File>Maps/RBS_CityStates.lua</File>
+    <File>Maps/RBS_LegendaryExtras.lua</File>
     <File>Maps/RBS_EqualRegions.lua</File>
+    <File>Maps/RBS_Mountains.lua</File>
     <File>Maps/RBS_LargerPangaea.lua</File>
     <File>Maps/RBS_Continents.lua</File>
     <File>Maps/RBS_Fractal.lua</File>
