@@ -50,6 +50,7 @@
       <File>Maps/RBS_Luxuries.lua</File>
       <File>Maps/RBS_TerrainBalance.lua</File>
       <File>Maps/RBS_TerrainYields.lua</File>
+      <File>Maps/RBS_YieldMix.lua</File>
       <File>Maps/RBS_StartBias.lua</File>
       <File>Maps/RBS_BiasRules.lua</File>
       <File>Maps/RBS_BiasPlan.lua</File>
@@ -95,6 +96,7 @@
     <File>Maps/RBS_Luxuries.lua</File>
     <File>Maps/RBS_TerrainBalance.lua</File>
     <File>Maps/RBS_TerrainYields.lua</File>
+    <File>Maps/RBS_YieldMix.lua</File>
     <File>Maps/RBS_StartBias.lua</File>
     <File>Maps/RBS_BiasRules.lua</File>
     <File>Maps/RBS_BiasPlan.lua</File>

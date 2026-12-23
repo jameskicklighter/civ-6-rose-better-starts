@@ -42,6 +42,14 @@ local CIV_TILE_BONUSES = {
 local CIV_TERRAIN_ADJACENT_MINIMUM = {
   CIVILIZATION_MALI = 3
 };
+-- A feature bias needs FEATURE_MINIMUM matching tiles within range; a
+-- civilization listed here first asks for this many (its strict profile)
+-- and falls back to the standard rule as above. Vietnam builds its
+-- specialty districts only on rainforest, marsh and woods. The terrain
+-- balance reads the same value as the floor its chop step fills up to.
+local CIV_FEATURE_MINIMUM = {
+  CIVILIZATION_VIETNAM = 10
+};
 -- The stock start check allows at most 2 desert tiles among the capital and
 -- its six neighbours (1 on a Balanced start). A civilization listed here may
 -- start on a plot with up to this many instead, when the plot passes every
@@ -467,18 +475,26 @@ local function LoadBiasProfiles()
   end
 
   -- Strict profiles: a copy with the raised adjacency minimum on the
-  -- passable terrain groups, tried before the standard profile; Base points
-  -- back to the standard one for the fallback. Built last so the copy
-  -- carries the tile bonus, the desert limit and the edge rows.
+  -- passable terrain groups and the raised minimum on the common feature
+  -- groups, tried before the standard profile; Base points back to the
+  -- standard one for the fallback. Built last so the copy carries the tile
+  -- bonus, the desert limit and the edge rows.
   local strictCivs = {};
-  for civType, _ in pairs(CIV_TERRAIN_ADJACENT_MINIMUM) do
-    strictCivs[#strictCivs + 1] = civType;
+  local strictSeen = {};
+  for _, minimums in ipairs({ CIV_TERRAIN_ADJACENT_MINIMUM, CIV_FEATURE_MINIMUM }) do
+    for civType, _ in pairs(minimums) do
+      if strictSeen[civType] ~= true then
+        strictSeen[civType] = true;
+        strictCivs[#strictCivs + 1] = civType;
+      end
+    end
   end
   table.sort(strictCivs);
   for n = 1, #strictCivs do
     local civType = strictCivs[n];
     local profile = profiles[civType];
     local adjacentMinimum = CIV_TERRAIN_ADJACENT_MINIMUM[civType];
+    local featureMinimum = CIV_FEATURE_MINIMUM[civType];
     if profile ~= nil and #profile.Tiers > 0 then
       local strict = {
         CivType = civType, Tiers = {}, RequiredTiers = profile.RequiredTiers, StrongestTier = profile.StrongestTier,
@@ -495,8 +511,14 @@ local function LoadBiasProfiles()
             Kind = group.Kind, Indices = group.Indices, Rare = group.Rare, Passable = group.Passable,
             Count = group.Count, Minimum = group.Minimum, AdjacentMinimum = group.AdjacentMinimum
           };
-          if copy.Kind == "TERRAIN" and copy.Passable and copy.AdjacentMinimum < adjacentMinimum then
+          if adjacentMinimum ~= nil and copy.Kind == "TERRAIN" and copy.Passable
+            and copy.AdjacentMinimum < adjacentMinimum then
             copy.AdjacentMinimum = adjacentMinimum;
+            raised = true;
+          end
+          if featureMinimum ~= nil and copy.Kind == "FEATURE" and not copy.Rare
+            and copy.Minimum < featureMinimum then
+            copy.Minimum = featureMinimum;
             raised = true;
           end
           groups[g] = copy;
@@ -844,6 +866,7 @@ Bias.ALWAYS_REQUIRED_MAX_TIER = ALWAYS_REQUIRED_MAX_TIER;
 Bias.STRONGEST_REQUIRED_MAX_TIER = STRONGEST_REQUIRED_MAX_TIER;
 Bias.PREFERENCE_BAND_PERCENT = PREFERENCE_BAND_PERCENT;
 Bias.TERRAIN_RANGE = TERRAIN_RANGE;
+Bias.CIV_FEATURE_MINIMUM = CIV_FEATURE_MINIMUM;
 Bias.AddChecksum = AddChecksum;
 Bias.YesNo = YesNo;
 Bias.AdjacentSeaSize = AdjacentSeaSize;

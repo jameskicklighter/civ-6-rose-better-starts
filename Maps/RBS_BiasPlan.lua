@@ -610,7 +610,7 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
       end
     end
 
-    -- The strict profile (a raised adjacency minimum) ranks above the
+    -- The strict profile (a raised minimum) ranks above the
     -- standard one: a region's record is its strict best when that is
     -- satisfied (Level 2), else its standard best (Level 1 when satisfied,
     -- 0 otherwise), so the plan prefers a strict region, then a standard

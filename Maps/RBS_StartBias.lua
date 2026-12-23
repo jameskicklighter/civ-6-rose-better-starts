@@ -57,7 +57,9 @@
 --     the map has no body that large)
 --     (so a Harbor fits at the capital); features need FEATURE_MINIMUM, one
 --     of them adjacent (RARE_FEATURE_MINIMUM and no adjacency when the group
---     holds a rare feature); resources RESOURCE_MINIMUM. So Canada and
+--     holds a rare feature; a civilization listed in CIV_FEATURE_MINIMUM,
+--     Vietnam, asks for that many first, with the same strict fallback as
+--     Mali); resources RESOURCE_MINIMUM. So Canada and
 --     Russia start on the tundra edge and Vietnam inside its woods, not a
 --     few tiles away from them.
 --   * Civilizations with enforced tiers are placed first, human players
@@ -257,7 +259,7 @@ RoseBetterStarts = RoseBetterStarts or {};
 RoseBetterStarts.Bias = RoseBetterStarts.Bias or {};
 local Bias = RoseBetterStarts.Bias;
 
-local BIAS_VERSION = 13;
+local BIAS_VERSION = 14;
 local ENFORCE_START_BIASES = true;
 -- The spreading pass after the re-matching (see the header); false leaves
 -- every start where the picks and the re-matching put it.

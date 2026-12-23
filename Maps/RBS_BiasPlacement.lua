@@ -277,7 +277,7 @@ local function RoseSetStartMajor(self, plots, regionIndex)
   end
   local best = BestCandidateForCiv(entry.Profile, candidates, self.majorStartPlots, limit, entry.Enforced, crowding);
   if entry.EnforceMode == "strict" and (best == nil or not best.Satisfied) and entry.Profile.Base ~= nil then
-    -- No plot here meets the raised adjacency after spacing: the standard
+    -- No plot here meets the raised minimum after spacing: the standard
     -- rule decides, and the civilization is judged by it from now on (the
     -- stock pick included, when nothing clears the buffer).
     best = BestCandidateForCiv(entry.Profile.Base, candidates, self.majorStartPlots, limit, entry.Enforced, crowding);

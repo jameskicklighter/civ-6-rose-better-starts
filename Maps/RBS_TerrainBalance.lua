@@ -51,7 +51,10 @@ local LandStartsByScore = Shared.LandStartsByScore;
 --    ChopRemove, a start above median + ChopTolerance loses marsh, then
 --    rainforest, then woods there, unless its yield score (step 2's
 --    target, read before the chops) is below the target. At most
---    ChopMaxChanges per start; marsh is never added.
+--    ChopMaxChanges per start; marsh is never added. A civilization with a
+--    feature minimum (the start-bias module's CIV_FEATURE_MINIMUM, Vietnam)
+--    is filled up to it the same way, with as many changes as that takes,
+--    and its band's top is at least that minimum.
 -- 2. Yields, in place of the bonus evening's average target: the target is
 --    the median score (Target), read on the map as it stands then (on
 --    Legendary after its extras). A start below it gets, while below, a
@@ -79,6 +82,17 @@ local LandStartsByScore = Shared.LandStartsByScore;
 --    makes it rich goes first, its standard tiles (CAP_STANDARD) last and
 --    never below the floors, which keep 2 food and 2 production tiles.
 --    Hills and terrain stay.
+-- 3. Food and production (MixMargin; nil is off), after step 2 has finished
+--    every start (RBS_YieldMix.lua): the median land start's food and its
+--    production are read once, and a start whose food or production lies
+--    more than MixMargin from them gets, up to MixMaxChanges, tiles turned
+--    from its larger yield into the other at the same score: grassland and
+--    plains (hills kept, woods kept), floodplains grassland and floodplains
+--    plains, rainforest and woods, marsh to woods. Each change must bring
+--    the larger gap down and take from a yield above the median's; a tile
+--    with 2 food and 2 production keeps both, and the first ring keeps a
+--    tile of 3 food and one of 2 production if it had them; the chop
+--    count, the relief and the score stay.
 -- Start biases come first: nothing removes a feature, swaps a terrain or
 -- removes a resource of the civilization's own StartBias rows (the tiers
 -- the start-bias module enforces), nor a terrain its ability scores
@@ -102,6 +116,7 @@ local TERRAIN_BALANCE_SETTINGS = {
     Chop = true, ChopRemove = true, ChopTolerance = 2, ChopMaxChanges = 4,
     BonusMax = 3, BonusExtra = 1, YieldFeatures = true, OasisMax = 1, TerrainSwaps = true, YieldMaxChanges = 6,
     FillWeaker = true, HillsMax = 2,
+    MixMargin = 5, MixMaxChanges = 8,
     Trim = true, TrimMargin = 6, TrimMax = 3, CapMargin = 10, CapMax = 8
   },
   [2] = {
@@ -110,6 +125,7 @@ local TERRAIN_BALANCE_SETTINGS = {
     Chop = true, ChopRemove = false, ChopTolerance = 3, ChopMaxChanges = 4,
     BonusMax = 3, BonusExtra = 1, YieldFeatures = true, OasisMax = 1, TerrainSwaps = true, YieldMaxChanges = 6,
     FillWeaker = true, HillsMax = 2,
+    MixMargin = 10, MixMaxChanges = 8,
     Trim = false, TrimMargin = 6, TrimMax = 3
   },
   [3] = {
@@ -166,7 +182,7 @@ local JUNGLE_TERRAINS = { TERRAIN_GRASS = "TERRAIN_PLAINS", TERRAIN_GRASS_HILLS 
 
 local TERRAFORM_KIND_CODES = {
   chop_add = 1, chop_remove = 2, yield_feature = 3, terrain = 4, trim_resource = 5, trim_feature = 6, cap_resource = 9, cap_feature = 10,
-  desert_clear = 7, mountain_hill = 8, hills = 11
+  desert_clear = 7, mountain_hill = 8, hills = 11, mix_terrain = 12, mix_feature = 13, mix_flood = 14
 };
 
 -- ---------------------------------------------------------------------------
@@ -493,7 +509,8 @@ end
 -- resource), so a plot the game refused once is not tried again.
 local TERRAFORM_LAYERS = {
   chop_add = "f", chop_remove = "f", yield_feature = "f", trim_feature = "f", cap_feature = "f",
-  terrain = "t", hills = "t", desert_clear = "t", mountain_hill = "t", trim_resource = "r", cap_resource = "r"
+  terrain = "t", hills = "t", desert_clear = "t", mountain_hill = "t", trim_resource = "r", cap_resource = "r",
+  mix_terrain = "t", mix_feature = "f", mix_flood = "t"
 };
 
 local function TerraformRefused(state, kind, plotIndex)
@@ -892,6 +909,16 @@ local function FindChopRemoval(state, data, startRecord, protection, reservedSta
   return best;
 end
 
+-- The chop count a civilization's start is filled up to whatever the band:
+-- its feature minimum from the start-bias module, else 0.
+local function CivChopFloor(startRecord)
+  local minimums = RoseBetterStarts.Bias ~= nil and RoseBetterStarts.Bias.CIV_FEATURE_MINIMUM or nil;
+  if minimums == nil or PlayerConfigurations == nil or PlayerConfigurations[startRecord.PlayerID] == nil then
+    return 0;
+  end
+  return minimums[PlayerConfigurations[startRecord.PlayerID]:GetCivilizationTypeName()] or 0;
+end
+
 -- The yields step's target over land starts (LandStartsByScore): the median
 -- score (Target "median"), else the rounded-up average.
 local function YieldTarget(settings, land, total)
@@ -960,14 +987,21 @@ local function BalanceChops(state, starts, reservedStartPlots, ownerStarts, seed
 
   for landNumber = 1, #land do
     local startRecord = land[landNumber];
-    startRecord.ChopLow = low;
-    startRecord.ChopHigh = high;
-    local protection = BiasProtection(startRecord);
     local count = counts[landNumber];
+    local civFloor = CivChopFloor(startRecord);
+    local startLow = math.max(low, civFloor);
+    local startHigh = math.max(high, civFloor);
+    local maxChanges = settings.ChopMaxChanges;
+    if civFloor > 0 then
+      maxChanges = math.max(maxChanges, startLow - count);
+    end
+    startRecord.ChopLow = low;
+    startRecord.ChopHigh = startHigh;
+    local protection = BiasProtection(startRecord);
     local added = 0;
     local removed = 0;
 
-    while count < low and added + removed < settings.ChopMaxChanges do
+    while count < startLow and added + removed < maxChanges do
       local pick = FindChopAddition(state, data, startRecord, reservedStartPlots, ownerStarts, seed);
       if pick == nil then
         break;
@@ -983,7 +1017,7 @@ local function BalanceChops(state, starts, reservedStartPlots, ownerStarts, seed
       count = ChopCount(startRecord, data.Chop);
     end
 
-    while settings.ChopRemove and weak[startRecord] ~= true and count > high and added + removed < settings.ChopMaxChanges do
+    while settings.ChopRemove and weak[startRecord] ~= true and count > startHigh and added + removed < maxChanges do
       local pick = FindChopRemoval(state, data, startRecord, protection, reservedStartPlots, ownerStarts, seed);
       if pick == nil then
         break;
@@ -1002,12 +1036,12 @@ local function BalanceChops(state, starts, reservedStartPlots, ownerStarts, seed
     -- left (no_plot); above for a start over the band where nothing is
     -- removed (ChopRemove off), weak where its yield score is below target.
     local status = "in_band";
-    if count > high and not settings.ChopRemove then
+    if count > startHigh and not settings.ChopRemove then
       status = "above";
-    elseif count > high and weak[startRecord] == true then
+    elseif count > startHigh and weak[startRecord] == true then
       status = "weak";
-    elseif count < low or count > high then
-      status = (added + removed >= settings.ChopMaxChanges) and "cap" or "no_plot";
+    elseif count < startLow or count > startHigh then
+      status = (added + removed >= maxChanges) and "cap" or "no_plot";
     end
     print(
       "RBS_CHOP_START player=" .. tostring(startRecord.PlayerID)
@@ -1019,6 +1053,7 @@ local function BalanceChops(state, starts, reservedStartPlots, ownerStarts, seed
       .. " high=" .. tostring(high)
       .. " added=" .. tostring(added)
       .. " removed=" .. tostring(removed)
+      .. ((civFloor > 0) and (" floor=" .. tostring(civFloor)) or "")
       .. " status=" .. status
     );
   end
@@ -1077,6 +1112,8 @@ Shared.AddFeature = AddFeature;
 Shared.TerraformRefused = TerraformRefused;
 Shared.RecordTerraform = RecordTerraform;
 Shared.RecordTerraformFailure = RecordTerraformFailure;
+Shared.LoadResourceTerrains = LoadResourceTerrains;
+Shared.ResourceKept = ResourceKept;
 Shared.ClearDesert = ClearDesert;
 Shared.FlattenMountains = FlattenMountains;
 Shared.YieldTarget = YieldTarget;

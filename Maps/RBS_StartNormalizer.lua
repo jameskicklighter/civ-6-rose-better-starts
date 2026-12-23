@@ -6,7 +6,9 @@
 -- uses them excepted), then bonus resources that
 -- raise weak land starts toward the median start, with chop features and,
 -- as a last resort, terrain (the terrain balance; on Balanced also trimming
--- strong starts). Switched off, the bonus evening aims at the average.
+-- strong starts), then food and production each evened toward the median
+-- start's by tiles turned from one into the other at the same score.
+-- Switched off, the bonus evening aims at the average.
 -- ===========================================================================
 
 RoseBetterStarts = RoseBetterStarts or {};
@@ -21,7 +23,7 @@ include "RBS_Mountains";
 RoseBetterStarts.Shared = RoseBetterStarts.Shared or {};
 local Shared = RoseBetterStarts.Shared;
 
-local VERSION = 14;
+local VERSION = 15;
 -- Diagnostic log lines (luxuries per start). Development copies keep them on;
 -- a release ships with false. They only print: nothing they compute reaches
 -- the map or the fingerprint, so peers with different settings still match.
@@ -36,6 +38,7 @@ include "RBS_StartScore";
 include "RBS_Luxuries";
 include "RBS_TerrainBalance";
 include "RBS_TerrainYields";
+include "RBS_YieldMix";
 
 local MAX_DISTANCE = Shared.MAX_DISTANCE;
 local FALLBACK_DISTANCE = Shared.FALLBACK_DISTANCE;
@@ -64,6 +67,7 @@ local FlattenMountains = Shared.FlattenMountains;
 local BalanceChops = Shared.BalanceChops;
 local LogChops = Shared.LogChops;
 local EvenBonusToMedian = Shared.EvenBonusToMedian;
+local EvenYieldMix = Shared.EvenYieldMix;
 local LogLuxuries = Shared.LogLuxuries;
 
 local function CollectStartingPlots(playerIDs, playerCount, startsByIndex, reservedStartPlots, ownerStarts)
@@ -377,6 +381,15 @@ function RoseBetterStarts.NormalizeMajorStrategics()
     end
     if not okBonus then
       print("RBS_BONUS_ERROR added=" .. tostring(#bonusPlacements) .. " error=" .. tostring(bonusError));
+    end
+  end
+
+  -- The terrain balance's food and production step, once the yield step
+  -- has finished every start.
+  if terraform ~= nil then
+    local okMix, mixError = pcall(EvenYieldMix, terraform, starts, reservedStartPlots, ownerStarts, seed);
+    if not okMix then
+      print("RBS_MIX_ERROR changes=" .. tostring(#terraform.Changes) .. " error=" .. tostring(mixError));
     end
   end
 
