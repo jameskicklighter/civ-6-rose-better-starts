@@ -140,6 +140,19 @@
 --     in; and after the preference score, when a region is down to
 --     CROWDING_SCARCE_LIVE such plots or fewer, one that blocks fewer of
 --     them. Otherwise fertility decides within the band as usual.
+--   * Settling the plan. The look-ahead sees one pick at a time, so before
+--     the first pick the whole plan is played through, the stock fallback
+--     and the final re-matching included (SettlePlan). When a civilization
+--     would end without its enforced bias, or a region would fall to the
+--     stock fallback, the plan is played again with wide picks (where every
+--     plot in the band boxes a region in, plots up to WIDE_BAND_PERCENT
+--     below the best fertility that box in fewer are taken instead) and with
+--     that civilization trading regions with each other one. A trial
+--     replaces the plan only when it lowers one of these counts and raises
+--     none: human players' unmet biases, all unmet biases, the tiles by
+--     which starts fall short of the stock buffer, stock fallbacks; nor may
+--     the closest pair within the buffer move closer. A plan that plays
+--     through cleanly is not touched.
 --   * Final re-matching. Once every region has its plot, civilizations whose
 --     enforced tiers are unmet at their own plot look for another picked
 --     plot that meets them, by augmenting paths: a civilization gives up its
@@ -259,7 +272,7 @@ RoseBetterStarts = RoseBetterStarts or {};
 RoseBetterStarts.Bias = RoseBetterStarts.Bias or {};
 local Bias = RoseBetterStarts.Bias;
 
-local BIAS_VERSION = 14;
+local BIAS_VERSION = 15;
 local ENFORCE_START_BIASES = true;
 -- The spreading pass after the re-matching (see the header); false leaves
 -- every start where the picks and the re-matching put it.
@@ -316,7 +329,7 @@ local function RoseInitStartBias(self, minor)
   local unmetCount = 0;
   local baseCount = 0;
 
-  local finalPlot = RematchStarts(self, plan);
+  local finalPlot = RematchStarts(plan);
   local rematchedCount = 0;
   local onFallbackCount = 0;
 

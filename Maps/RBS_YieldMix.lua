@@ -16,6 +16,7 @@ local IsCloserThanOthers = Shared.IsCloserThanOthers;
 local LoadBonusYields = Shared.LoadBonusYields;
 local PlotScoredYield = Shared.PlotScoredYield;
 local ScoreWeight = Shared.ScoreWeight;
+local CivBonusCredit = Shared.CivBonusCredit;
 local StartMix = Shared.StartMix;
 local MedianOf = Shared.MedianOf;
 local LoadTerraformData = Shared.LoadTerraformData;
@@ -27,6 +28,7 @@ local RecordTerraform = Shared.RecordTerraform;
 local RecordTerraformFailure = Shared.RecordTerraformFailure;
 local LoadResourceTerrains = Shared.LoadResourceTerrains;
 local ResourceKept = Shared.ResourceKept;
+local CivTerrain = Shared.CivTerrain;
 
 local MIX_CHANGE_DISTANCE = 2;
 local MIX_KEY_OFFSET = 13000;
@@ -35,8 +37,10 @@ local MIX_KEY_OFFSET = 13000;
 -- each moves food and production, and that it keeps their sum, is read
 -- from the yield tables per plot; a conversion that would change the sum
 -- is never made. Hills stay hills; desert, tundra, snow, water, mountains
--- and marsh creation are not in the list. The index is the tie-break key's
--- offset from MIX_KEY_OFFSET.
+-- and marsh creation are not in the list, but a terrain conversion's new
+-- terrain becomes the civilization's own form where it has one
+-- (CivTerrain: Russia's tundra hills for plains hills). The index is the
+-- tie-break key's offset from MIX_KEY_OFFSET.
 local MIX_CONVERSIONS = {
   { Kind = "mix_terrain", From = "TERRAIN_GRASS",        To = "TERRAIN_PLAINS" },
   { Kind = "mix_terrain", From = "TERRAIN_GRASS_HILLS",  To = "TERRAIN_PLAINS_HILLS" },
@@ -147,15 +151,17 @@ end
 
 -- The conversion that brings the start's larger gap down most: one to
 -- MIX_CHANGE_DISTANCE out, food and production together unchanged by the
--- yield tables, taking from the yield whose gap (foodGap or productionGap,
--- each the start's yield minus the median's) lies higher, and only while
--- that gap is above zero: a start at or below the median on both keeps its
--- mix, as the lift has already raised its total. Accepted only when the
--- larger of the two gaps' sizes after it is smaller than now. The plot:
--- land, passable, no natural wonder, no start, every other start more than
--- max(distance, TERRAFORM_ISOLATION) away, not refused before on a layer it
--- changes, no terrain the civilization's ability scores; a terrain or
--- feature the civilization's bias protects changes only into another it
+-- yield tables (with the ability's yield, CivBonusCredit, on a terrain that
+-- is the civilization's own form), taking from the yield whose gap
+-- (foodGap or productionGap, each the start's yield minus the median's)
+-- lies higher, and only while that gap is above zero: a start at or below
+-- the median on both keeps its mix, as the lift has already raised its
+-- total. Accepted only when the larger of the two gaps' sizes after it is
+-- smaller than now. The plot: land, passable, no natural wonder, no start,
+-- every other start more than max(distance, TERRAFORM_ISOLATION) away, not
+-- refused before on a layer it changes, no terrain the civilization's
+-- ability scores (a new terrain that is its own form excepted); a terrain
+-- or feature the civilization's bias protects changes only into another it
 -- protects; a resource stays valid on the new terrain
 -- (Resource_ValidTerrains), and a plot whose feature changes has none. A
 -- tile with at least 2 food and 2 production, as the score reads it
@@ -172,6 +178,8 @@ local function FindMixConversion(state, data, yields, conversions, resourceTerra
   local raiseFood = productionGap > foodGap;
   local current = math.max(math.abs(foodGap), math.abs(productionGap));
   local civBonus = startRecord.CivScoreBonus;
+  local civFood = civBonus and civBonus.Yield == "Food";
+  local civCredit = CivBonusCredit(startRecord);
   local best = nil;
   local nearby = startRecord.Nearby;
   -- The first ring's tiles with 3 food or more and with 2 production or
@@ -210,6 +218,12 @@ local function FindMixConversion(state, data, yields, conversions, resourceTerra
         local conversion = conversions[c];
         local newTerrain, newFeature = ConversionResult(state, data, conversion, plot, oldTerrain, oldFeature);
         local open = newTerrain ~= nil;
+        local ownForm = false;
+        if open and conversion.Kind == "mix_terrain" then
+          local form = CivTerrain(startRecord, plot, newTerrain, data, resourceTerrains);
+          ownForm = form ~= newTerrain;
+          newTerrain = form;
+        end
         if open then
           local terrainChanges = newTerrain ~= oldTerrain;
           local featureChanges = newFeature ~= oldFeature;
@@ -217,7 +231,8 @@ local function FindMixConversion(state, data, yields, conversions, resourceTerra
             and not (featureChanges and TerraformRefused(state, "mix_feature", entry.PlotIndex))
             and not (terrainChanges and protection.Terrains[oldTerrain] == true and protection.Terrains[newTerrain] ~= true)
             and not (featureChanges and protection.Features[oldFeature] == true and protection.Features[newFeature] ~= true)
-            and not (civBonus and ((civBonus.ByIndex[oldTerrain] or 0) ~= 0 or (civBonus.ByIndex[newTerrain] or 0) ~= 0));
+            and not (civBonus and ((civBonus.ByIndex[oldTerrain] or 0) ~= 0
+              or (not ownForm and (civBonus.ByIndex[newTerrain] or 0) ~= 0)));
           if open then
             if featureChanges then
               open = plot:GetResourceCount() == 0;
@@ -227,24 +242,40 @@ local function FindMixConversion(state, data, yields, conversions, resourceTerra
           end
         end
         if open then
-          local total = TileYield(yields, newTerrain, newFeature) - TileYield(yields, oldTerrain, oldFeature);
-          local food = TileYield(yields.Food, newTerrain, newFeature) - TileYield(yields.Food, oldTerrain, oldFeature);
-          local tileLow = math.min(tileFood + food, tileProduction - food);
+          -- The tile's own change, and the ability's on a new own-form
+          -- terrain: per tile (civTile) and as the score weighs it (civGain).
+          local tileTotal = TileYield(yields, newTerrain, newFeature) - TileYield(yields, oldTerrain, oldFeature);
+          local tileFoodChange = TileYield(yields.Food, newTerrain, newFeature) - TileYield(yields.Food, oldTerrain, oldFeature);
+          local civTile = 0;
+          local civGain = 0;
+          if ownForm then
+            civTile = civBonus and (civBonus.ByIndex[newTerrain] or 0) or 0;
+            civGain = CivBonusCredit(startRecord, entry.PlotIndex, newTerrain) - civCredit;
+          end
+          local newFood = tileFood + tileFoodChange;
+          local newProduction = tileProduction + tileTotal - tileFoodChange;
+          if civFood then
+            newFood = newFood + civTile;
+          else
+            newProduction = newProduction + civTile;
+          end
+          local total = weight * tileTotal + civGain;
+          local shift = weight * tileFoodChange + (civFood and civGain or 0);
+          local tileLow = math.min(newFood, newProduction);
           local ringKept = true;
           if distance == 1 then
             local foodLeft = ringFood;
             local productionLeft = ringProduction;
-            if tileFood >= 3 and tileFood + food < 3 then
+            if tileFood >= 3 and newFood < 3 then
               foodLeft = foodLeft - 1;
             end
-            if tileProduction >= 2 and tileProduction - food < 2 then
+            if tileProduction >= 2 and newProduction < 2 then
               productionLeft = productionLeft - 1;
             end
             ringKept = not (ringFood > 0 and foodLeft == 0) and not (ringProduction > 0 and productionLeft == 0);
           end
-          if total == 0 and food ~= 0 and (food > 0) == raiseFood and not (tileFull and tileLow < 2)
+          if total == 0 and shift ~= 0 and (shift > 0) == raiseFood and not (tileFull and tileLow < 2)
             and ringKept then
-            local shift = weight * food;
             local after = math.max(math.abs(foodGap + shift), math.abs(productionGap - shift));
             if after < current and (best == nil or after <= best.After) then
               local key = GetTieBreakKey(seed, startRecord.PlotIndex, MIX_KEY_OFFSET + conversion.Number, entry.PlotIndex);
@@ -317,7 +348,9 @@ end
 -- Step 3 (MixMargin), after the yield step has finished every start. The
 -- medians are read once over every land start's StartMix before any
 -- change, so the start order cannot change the targets; land starts in
--- plot-index order. Every change lies farther than TERRAFORM_ISOLATION from
+-- plot-index order. A start whose spread before the step (MixSpread) is
+-- above MixFarGap may make MixFarMaxChanges changes instead of
+-- MixMaxChanges. Every change lies farther than TERRAFORM_ISOLATION from
 -- every other start and keeps food plus production, so no start's change
 -- reaches another start's score or chops. Changes go to state.Changes.
 local function EvenYieldMix(state, starts, reservedStartPlots, ownerStarts, seed)
@@ -368,7 +401,12 @@ local function EvenYieldMix(state, starts, reservedStartPlots, ownerStarts, seed
     local food = land[landNumber].Food;
     local production = land[landNumber].Production;
     local changes = 0;
-    while changes < maxChanges and MixSpread(food - medianFood, production - medianProduction) > margin do
+    local startLimit = maxChanges;
+    if settings.MixFarGap ~= nil and settings.MixFarMaxChanges ~= nil
+      and MixSpread(food - medianFood, production - medianProduction) > settings.MixFarGap then
+      startLimit = settings.MixFarMaxChanges;
+    end
+    while changes < startLimit and MixSpread(food - medianFood, production - medianProduction) > margin do
       local pick = FindMixConversion(state, data, yields, conversions, resourceTerrains, startRecord, protection,
         reservedStartPlots, ownerStarts, seed, food - medianFood, production - medianProduction);
       if pick == nil then
@@ -415,7 +453,7 @@ local function EvenYieldMix(state, starts, reservedStartPlots, ownerStarts, seed
     -- (no_option).
     local status = "in_band";
     if spreadAfter > margin then
-      if changes >= maxChanges then
+      if changes >= startLimit then
         status = "limit";
       elseif math.max(food - medianFood, production - medianProduction) <= 0 then
         status = "no_surplus";
@@ -433,6 +471,7 @@ local function EvenYieldMix(state, starts, reservedStartPlots, ownerStarts, seed
       .. " before=" .. tostring(land[landNumber].Food) .. "," .. tostring(land[landNumber].Production)
       .. " after=" .. tostring(food) .. "," .. tostring(production)
       .. " changes=" .. tostring(changes)
+      .. " limit=" .. tostring(startLimit)
       .. " status=" .. status
     );
   end

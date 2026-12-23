@@ -39,6 +39,12 @@ local LandStartsByScore = Shared.LandStartsByScore;
 --    or the start's bias protects it; a start whose protected terrains hold
 --    any mountain keeps all its mountains in this step (RBS_Mountains.lua
 --    has shaped the whole map before the starts).
+-- In these steps and the ones below, wherever the balance would make a
+-- terrain for which the civilization has its own form (CIV_TERRAIN_FORMS:
+-- Russia, tundra hills for plains hills, which its ability scores as
+-- plains hills), it makes that form instead when the plot touches tundra
+-- and its feature and resource are valid on it (CivTerrain), else the
+-- plains hills.
 -- Then it pushes every land start toward the median land start within a
 -- tolerance band, in two steps; Balanced works in both directions,
 -- Standard and Legendary only lift (nothing is removed there, so the
@@ -64,8 +70,9 @@ local LandStartsByScore = Shared.LandStartsByScore;
 --    (YieldFeatures), else a terrain swap within
 --    YIELD_CHANGE_DISTANCE (TerrainSwaps; TERRAIN_SWAPS: hills stay hills,
 --    flat stays flat, and mountains, water, river courses and coastlines
---    never change), at most YieldMaxChanges in all. When none of those is
---    left, up to BonusExtra more bonus resources.
+--    never change), at most YieldMaxChanges in all, or YieldFarExtra more
+--    for a start at least YieldFarGap below the target before its lift.
+--    When none of those is left, up to BonusExtra more bonus resources.
 --    With FillWeaker, before each of these changes the score is split into
 --    food and production, and whatever raises the lower of the two is tried
 --    first, in the same order: a bonus resource, a feature, then (for
@@ -81,14 +88,20 @@ local LandStartsByScore = Shared.LandStartsByScore;
 --    first ring too and with chops down to half the band's low end: what
 --    makes it rich goes first, its standard tiles (CAP_STANDARD) last and
 --    never below the floors, which keep 2 food and 2 production tiles.
---    Hills and terrain stay.
+--    With CapFlatten, once nothing is left to remove, a hill one or two
+--    tiles out becomes flat (HILL_FLATTENS), the second ring first, within
+--    the same CapMax and floors, while more than two hills stay there, and
+--    never for a civilization in CAP_FLATTEN_KEPT (Inca), a coastal hill
+--    or a tile an earlier change touched. Other terrain stays.
 -- 3. Food and production (MixMargin; nil is off), after step 2 has finished
 --    every start (RBS_YieldMix.lua): the median land start's food and its
 --    production are read once, and a start whose food or production lies
---    more than MixMargin from them gets, up to MixMaxChanges, tiles turned
---    from its larger yield into the other at the same score: grassland and
---    plains (hills kept, woods kept), floodplains grassland and floodplains
---    plains, rainforest and woods, marsh to woods. Each change must bring
+--    more than MixMargin from them gets, up to MixMaxChanges
+--    (MixFarMaxChanges when one of them lies more than MixFarGap away
+--    before the step), tiles turned from its larger yield into the other at
+--    the same score: grassland and plains (hills kept, woods kept),
+--    floodplains grassland and floodplains plains, rainforest and woods,
+--    marsh to woods. Each change must bring
 --    the larger gap down and take from a yield above the median's; a tile
 --    with 2 food and 2 production keeps both, and the first ring keeps a
 --    tile of 3 food and one of 2 production if it had them; the chop
@@ -96,7 +109,8 @@ local LandStartsByScore = Shared.LandStartsByScore;
 -- Start biases come first: nothing removes a feature, swaps a terrain or
 -- removes a resource of the civilization's own StartBias rows (the tiers
 -- the start-bias module enforces), nor a terrain its ability scores
--- (CIV_SCORE_BONUSES). Every feature, terrain or trim change lies farther
+-- (CIV_SCORE_BONUSES), and the cap flattens no hill of those. Every
+-- feature, terrain or trim change lies farther
 -- than TERRAFORM_ISOLATION from every other start, and every added bonus
 -- outside every other start's score (as in the bonus evening), so no change
 -- reaches another start's chops, score or bias and the order of the starts
@@ -115,17 +129,21 @@ local TERRAIN_BALANCE_SETTINGS = {
     DesertClear = 5, MountainHills = true,
     Chop = true, ChopRemove = true, ChopTolerance = 2, ChopMaxChanges = 4,
     BonusMax = 3, BonusExtra = 1, YieldFeatures = true, OasisMax = 1, TerrainSwaps = true, YieldMaxChanges = 6,
+    YieldFarGap = 8, YieldFarExtra = 2,
     FillWeaker = true, HillsMax = 2,
     MixMargin = 5, MixMaxChanges = 8,
-    Trim = true, TrimMargin = 6, TrimMax = 3, CapMargin = 10, CapMax = 8
+    MixFarGap = 15, MixFarMaxChanges = 12,
+    Trim = true, TrimMargin = 6, TrimMax = 3, CapMargin = 6, CapMax = 8, CapFlatten = true
   },
   [2] = {
     Enabled = true, Target = "median",
     DesertClear = 5, MountainHills = true,
     Chop = true, ChopRemove = false, ChopTolerance = 3, ChopMaxChanges = 4,
     BonusMax = 3, BonusExtra = 1, YieldFeatures = true, OasisMax = 1, TerrainSwaps = true, YieldMaxChanges = 6,
+    YieldFarGap = 8, YieldFarExtra = 2,
     FillWeaker = true, HillsMax = 2,
     MixMargin = 10, MixMaxChanges = 8,
+    MixFarGap = 15, MixFarMaxChanges = 12,
     Trim = false, TrimMargin = 6, TrimMax = 3
   },
   [3] = {
@@ -133,6 +151,7 @@ local TERRAIN_BALANCE_SETTINGS = {
     DesertClear = 5, MountainHills = true,
     Chop = true, ChopRemove = false, ChopTolerance = 2, ChopMaxChanges = 4,
     BonusMax = 3, BonusExtra = 1, YieldFeatures = true, OasisMax = 1, TerrainSwaps = true, YieldMaxChanges = 6,
+    YieldFarGap = 8, YieldFarExtra = 2,
     FillWeaker = true, HillsMax = 2,
     Trim = false, TrimMargin = 6, TrimMax = 3
   }
@@ -171,6 +190,33 @@ local HILL_RISES = {
   { From = "TERRAIN_GRASS",  To = "TERRAIN_GRASS_HILLS" },
   { From = "TERRAIN_PLAINS", To = "TERRAIN_PLAINS_HILLS" }
 };
+-- The cap's last rung (CapFlatten): hills flattened, one production less.
+local HILL_FLATTENS = {
+  { From = "TERRAIN_GRASS_HILLS",  To = "TERRAIN_GRASS" },
+  { From = "TERRAIN_PLAINS_HILLS", To = "TERRAIN_PLAINS" },
+  { From = "TERRAIN_TUNDRA_HILLS", To = "TERRAIN_TUNDRA" },
+  { From = "TERRAIN_DESERT_HILLS", To = "TERRAIN_DESERT" }
+};
+-- Civilizations whose hills the cap never flattens: Inca's terrace farms
+-- need hills (Ethiopia, Greece, Korea and Maya keep theirs through their
+-- bias rows).
+local CAP_FLATTEN_KEPT = { CIVILIZATION_INCA = true };
+-- The terrain a civilization gets wherever the balance would make another
+-- next to its start (CivTerrain). Russia gets tundra hills for plains
+-- hills: its ability gives tundra one more production (CIV_SCORE_BONUSES),
+-- so they have the same food and production as plains hills, and the
+-- faith besides; hills are mostly mined. Flat plains stay plains: tundra
+-- takes no farm, so flat tundra would lose the farm plains can have.
+-- Canada has no entry: its tundra food needs a farm and counts on three
+-- tiles only.
+local CIV_TERRAIN_FORMS = {
+  CIVILIZATION_RUSSIA = { TERRAIN_PLAINS_HILLS = "TERRAIN_TUNDRA_HILLS" }
+};
+-- A form of that kind is made only next to terrain of its own climate, so no
+-- tile of it stands alone; one made earlier counts for the next.
+local CIV_FORM_NEIGHBOURS = {
+  TERRAIN_TUNDRA_HILLS = { "TERRAIN_TUNDRA", "TERRAIN_TUNDRA_HILLS", "TERRAIN_TUNDRA_MOUNTAIN" }
+};
 -- Chop removal order: marsh first, woods last; any other chop feature after.
 local CHOP_REMOVAL_RANKS = { FEATURE_MARSH = 0, FEATURE_JUNGLE = 1, FEATURE_FOREST = 2 };
 -- Codes folded into the fingerprint, one per kind of change.
@@ -182,7 +228,7 @@ local JUNGLE_TERRAINS = { TERRAIN_GRASS = "TERRAIN_PLAINS", TERRAIN_GRASS_HILLS 
 
 local TERRAFORM_KIND_CODES = {
   chop_add = 1, chop_remove = 2, yield_feature = 3, terrain = 4, trim_resource = 5, trim_feature = 6, cap_resource = 9, cap_feature = 10,
-  desert_clear = 7, mountain_hill = 8, hills = 11, mix_terrain = 12, mix_feature = 13, mix_flood = 14
+  desert_clear = 7, mountain_hill = 8, hills = 11, mix_terrain = 12, mix_feature = 13, mix_flood = 14, cap_flatten = 15
 };
 
 -- ---------------------------------------------------------------------------
@@ -194,13 +240,19 @@ local TERRAFORM_KIND_CODES = {
 -- ValidTerrains nil when Feature_ValidTerrains is missing (then no plot with
 -- a feature has its terrain swapped). Food and Production are the bonus
 -- yields per resource index, for the trim's food and production guard.
+-- FlatTo is each hills terrain's flat one (HILL_FLATTENS), Hills every
+-- hills terrain.
 local function LoadTerraformData()
   local data = {
     Chop = nil, ChopRank = {}, Forest = nil, Jungle = nil, Oasis = nil, JungleTerrain = {}, ValidTerrains = nil, SwapTo = {}, HillsTo = {},
+    FlatTo = {}, Hills = {},
     TerrainName = {}, FeatureName = {}, ResourceName = {}, Bonus = {}, Food = {}, Production = {}
   };
   for row in GameInfo.Terrains() do
     data.TerrainName[row.Index] = row.TerrainType;
+    if string.sub(row.TerrainType, -6) == "_HILLS" then
+      data.Hills[row.Index] = true;
+    end
   end
   for row in GameInfo.Features() do
     data.FeatureName[row.Index] = row.FeatureType;
@@ -263,6 +315,13 @@ local function LoadTerraformData()
     local to = GameInfo.Terrains[HILL_RISES[riseNumber].To];
     if from ~= nil and to ~= nil then
       data.HillsTo[from.Index] = to.Index;
+    end
+  end
+  for flattenNumber = 1, #HILL_FLATTENS do
+    local from = GameInfo.Terrains[HILL_FLATTENS[flattenNumber].From];
+    local to = GameInfo.Terrains[HILL_FLATTENS[flattenNumber].To];
+    if from ~= nil and to ~= nil then
+      data.FlatTo[from.Index] = to.Index;
     end
   end
   if GameInfo.Resource_YieldChanges ~= nil then
@@ -510,7 +569,7 @@ end
 local TERRAFORM_LAYERS = {
   chop_add = "f", chop_remove = "f", yield_feature = "f", trim_feature = "f", cap_feature = "f",
   terrain = "t", hills = "t", desert_clear = "t", mountain_hill = "t", trim_resource = "r", cap_resource = "r",
-  mix_terrain = "t", mix_feature = "f", mix_flood = "t"
+  mix_terrain = "t", mix_feature = "f", mix_flood = "t", cap_flatten = "t"
 };
 
 local function TerraformRefused(state, kind, plotIndex)
@@ -520,8 +579,13 @@ end
 -- Logs a change and appends it to state.Changes as { Kind, PlotIndex,
 -- NewIndex } (the kind's code and the new type index, -1 for a removal).
 -- Rainforest that turned grassland into plains also appends that terrain
--- change (the terrain kind's code) and logs terrain=from>to.
+-- change (the terrain kind's code) and logs terrain=from>to. The plot goes
+-- into state.ChangedPlots, which the cap's flattening reads.
 local function RecordTerraform(state, startRecord, kind, pick, fromName, toName, gain, newIndex, terrainNames)
+  if state.ChangedPlots == nil then
+    state.ChangedPlots = {};
+  end
+  state.ChangedPlots[pick.PlotIndex] = true;
   state.Changes[#state.Changes + 1] = {
     Kind = TERRAFORM_KIND_CODES[kind], PlotIndex = pick.PlotIndex, NewIndex = newIndex
   };
@@ -606,6 +670,93 @@ local function ResourceKept(plot, terrainIndex, resourceTerrains)
   return valid ~= nil and valid[terrainIndex] == true;
 end
 
+-- The start's civilization type name, or nil.
+local function StartCivType(startRecord)
+  if PlayerConfigurations == nil or PlayerConfigurations[startRecord.PlayerID] == nil then
+    return nil;
+  end
+  return PlayerConfigurations[startRecord.PlayerID]:GetCivilizationTypeName();
+end
+
+-- The start's CIV_TERRAIN_FORMS by terrain index (each form's terrain index
+-- and the set of terrains it must touch, nil for any), or false; cached on
+-- the start record.
+local function CivTerrainForms(startRecord)
+  if startRecord.TerrainForms ~= nil then
+    return startRecord.TerrainForms;
+  end
+  local forms = false;
+  local civType = StartCivType(startRecord);
+  local names = (civType ~= nil) and CIV_TERRAIN_FORMS[civType] or nil;
+  if names ~= nil then
+    forms = {};
+    for fromType, toType in pairs(names) do
+      local from = GameInfo.Terrains[fromType];
+      local to = GameInfo.Terrains[toType];
+      if from ~= nil and to ~= nil then
+        local nextTo = nil;
+        if CIV_FORM_NEIGHBOURS[toType] ~= nil then
+          nextTo = {};
+          for n = 1, #CIV_FORM_NEIGHBOURS[toType] do
+            local row = GameInfo.Terrains[CIV_FORM_NEIGHBOURS[toType][n]];
+            if row ~= nil then
+              nextTo[row.Index] = true;
+            end
+          end
+        end
+        forms[from.Index] = { Terrain = to.Index, NextTo = nextTo };
+      end
+    end
+  end
+  startRecord.TerrainForms = forms;
+  return forms;
+end
+
+-- Whether a plot has a neighbour with one of the terrains (nil: any).
+local function TouchesTerrain(plot, terrains)
+  if terrains == nil then
+    return true;
+  end
+  for direction = 0, 5 do
+    local other = Map.GetAdjacentPlot(plot:GetX(), plot:GetY(), direction);
+    if other ~= nil and terrains[other:GetTerrainType()] == true then
+      return true;
+    end
+  end
+  return false;
+end
+
+-- The terrain to set on a plot where the balance would set terrainIndex:
+-- the civilization's own form of it (CIV_TERRAIN_FORMS) when the plot
+-- touches terrain of that climate (CIV_FORM_NEIGHBOURS), the plot's
+-- feature is valid there (Feature_ValidTerrains; without that table, only a
+-- plot with no feature) and its resource may sit there (ResourceKept), else
+-- terrainIndex itself.
+local function CivTerrain(startRecord, plot, terrainIndex, data, resourceTerrains)
+  local forms = CivTerrainForms(startRecord);
+  local entry = forms and forms[terrainIndex] or nil;
+  if entry == nil or not TouchesTerrain(plot, entry.NextTo) then
+    return terrainIndex;
+  end
+  local form = entry.Terrain;
+  local featureIndex = plot:GetFeatureType();
+  if featureIndex ~= nil and featureIndex >= 0
+    and (data.ValidTerrains == nil or data.ValidTerrains[featureIndex] == nil
+      or data.ValidTerrains[featureIndex][form] ~= true) then
+    return terrainIndex;
+  end
+  if not ResourceKept(plot, form, resourceTerrains) then
+    return terrainIndex;
+  end
+  return form;
+end
+
+-- Whether the cap keeps every hill of the start (CAP_FLATTEN_KEPT).
+local function CapFlattenKept(startRecord)
+  local civType = StartCivType(startRecord);
+  return civType ~= nil and CAP_FLATTEN_KEPT[civType] == true;
+end
+
 -- A clearing change's score gain: the start's score after the change minus
 -- before (0 beyond BONUS_SCORE_RADIUS or without the yield tables).
 local function ClearingGain(startRecord, yields, distance, scoreBefore)
@@ -670,6 +821,7 @@ local function ClearDesert(state, starts, reservedStartPlots, ownerStarts, seed)
             if GetTieBreakKey(seed, startRecord.PlotIndex, DESERT_CLEAR_KEY_OFFSET, entry.PlotIndex) % 2 == 0 then
               newTerrain = targets.Grass;
             end
+            newTerrain = CivTerrain(startRecord, plot, newTerrain, data, resourceTerrains);
             if featureIndex ~= nil and featureIndex >= 0 then
               skippedFeature = skippedFeature + 1;
             elseif protection.Terrains[oldTerrain] == true then
@@ -774,6 +926,7 @@ local function FlattenMountains(state, starts, reservedStartPlots, ownerStarts)
         if entry.Distance == 1 and newTerrain ~= nil and not plot:IsWater()
           and (plot:IsRiver() or plot:IsCoastalLand()) then
           candidates = candidates + 1;
+          newTerrain = CivTerrain(startRecord, plot, newTerrain, data, resourceTerrains);
           local featureIndex = plot:GetFeatureType();
           if mountainCiv then
             -- The whole start keeps its mountains.
@@ -1114,6 +1267,8 @@ Shared.RecordTerraform = RecordTerraform;
 Shared.RecordTerraformFailure = RecordTerraformFailure;
 Shared.LoadResourceTerrains = LoadResourceTerrains;
 Shared.ResourceKept = ResourceKept;
+Shared.CivTerrain = CivTerrain;
+Shared.CapFlattenKept = CapFlattenKept;
 Shared.ClearDesert = ClearDesert;
 Shared.FlattenMountains = FlattenMountains;
 Shared.YieldTarget = YieldTarget;

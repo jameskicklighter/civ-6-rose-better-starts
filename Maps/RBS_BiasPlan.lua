@@ -47,6 +47,10 @@ local CENTRE_SLACK = 2;
 -- so a region with one lone satisfying plot loses to one with several while
 -- fertility still decides between well-stocked regions.
 local REGION_ROBUSTNESS_CAP = 4;
+-- With wide picks (chosen by SettlePlan), when every plot in the fertility
+-- band would leave another region without a plot, the plots down to this many
+-- percent below the best fertility are looked at too (BestCandidateForCiv).
+local WIDE_BAND_PERCENT = 40;
 
 local EMPTY_PROFILE = { CivType = "NONE", Tiers = {}, RequiredTiers = {}, StrongestTier = nil };
 
@@ -334,8 +338,11 @@ end
 -- SatisfyingCount (plots at that level). With a crowding function (pick
 -- time), the plots within the band are compared by the regions they would
 -- box in before the preference score, and by the share of other regions'
--- satisfying plots they block after it.
-local function BestCandidateForCiv(profile, candidates, placedPlots, limit, enforcedTiers, crowding)
+-- satisfying plots they block after it. With wide, when every plot in the
+-- band boxes a region in, the plots below it (WIDE_BAND_PERCENT) that box in fewer
+-- replace the band: those within a band of the most fertile of them compete
+-- as above, and the result carries Widened.
+local function BestCandidateForCiv(profile, candidates, placedPlots, limit, enforcedTiers, crowding, wide)
   local evaluated = {};
   local bestMet = -1;
 
@@ -414,6 +421,47 @@ local function BestCandidateForCiv(profile, candidates, placedPlots, limit, enfo
     end
   end
 
+  local widened = false;
+  if wide == true and crowding ~= nil and bestFertility > 0 then
+    local fewest = nil;
+    for n = 1, #contenders do
+      if fewest == nil or contenders[n].Boxes < fewest then
+        fewest = contenders[n].Boxes;
+      end
+    end
+    if fewest > 0 then
+      local wider = {};
+      local widerBest = nil;
+      for n = 1, #evaluated do
+        local entry = evaluated[n];
+        if AtLevel(entry) and not InBand(entry.Fertility, bestFertility)
+          and entry.Fertility * 100 >= bestFertility * (100 - WIDE_BAND_PERCENT) then
+          entry.Boxes, entry.Damage = crowding(entry.Candidate);
+          if entry.Boxes < fewest then
+            fewest = entry.Boxes;
+            wider = {};
+            widerBest = nil;
+            widened = true;
+          end
+          if widened and entry.Boxes == fewest then
+            wider[#wider + 1] = entry;
+            if widerBest == nil or entry.Fertility > widerBest then
+              widerBest = entry.Fertility;
+            end
+          end
+        end
+      end
+      if widened then
+        contenders = {};
+        for n = 1, #wider do
+          if InBand(wider[n].Fertility, widerBest) then
+            contenders[#contenders + 1] = wider[n];
+          end
+        end
+      end
+    end
+  end
+
   local best = nil;
   for n = 1, #contenders do
     local entry = contenders[n];
@@ -439,6 +487,7 @@ local function BestCandidateForCiv(profile, candidates, placedPlots, limit, enfo
   end
   best.BestFertility = bestFertility;
   best.SatisfyingCount = satisfyingCount;
+  best.Widened = widened;
   return best;
 end
 
@@ -500,6 +549,63 @@ local function GetKey(seed, playerID, listIndex)
   return listIndex;
 end
 
+-- The rule a civilization is judged by in a region: a civilization with a
+-- strict profile by that one when the region satisfies it, by the standard
+-- profile otherwise. Returns the profile, the enforcement mode and the level.
+local function RuleInRegion(civ, regionIndex)
+  if civ.Strict ~= nil and civ.EnforceMode == "all" and regionIndex ~= nil then
+    local best = civ.BestByRegion[regionIndex];
+    if best ~= nil and best.Level == 2 then
+      return civ.Strict, "strict", "strict";
+    end
+    return civ.Profile, civ.EnforceMode, "standard";
+  end
+  return civ.Profile, civ.EnforceMode, "-";
+end
+
+-- Gives an entry its region: the rule that applies there, the region's
+-- candidates and the plots that satisfy its civilization's enforced tiers
+-- (every valid plot for an unenforced one): what the look-ahead protects for
+-- this region while earlier regions pick.
+local function SetEntryRegion(entry, civ, regionIndex, candidates)
+  entry.Civ = civ;
+  entry.Enforced = civ.Enforced;
+  entry.Profile, entry.EnforceMode, entry.Level = RuleInRegion(civ, regionIndex);
+  entry.Region = regionIndex;
+  entry.Candidates = candidates;
+
+  local satisfying = {};
+  local satisfyingBase = nil;
+  if entry.Profile.Base ~= nil then
+    satisfyingBase = {};
+  end
+  for c = 1, #candidates do
+    local candidate = candidates[c];
+    local keep = AllowedFor(entry.Profile, candidate);
+    if keep and #entry.Enforced > 0 then
+      if candidate.Nearby == nil then
+        candidate.Nearby = CollectWithin(candidate.Plot, TERRAIN_RANGE);
+      end
+      local flags = EvaluatePlot(entry.Profile, candidate.Plot, candidate.Nearby);
+      keep = TiersMet(flags, entry.Enforced);
+      if satisfyingBase ~= nil and not keep then
+        -- Plots that meet the standard rule but not the strict one: the
+        -- look-ahead's second line of protection for this region.
+        local baseFlags = EvaluatePlot(entry.Profile.Base, candidate.Plot, candidate.Nearby);
+        if TiersMet(baseFlags, entry.Enforced) then
+          satisfyingBase[#satisfyingBase + 1] = candidate;
+        end
+      end
+    end
+    if keep then
+      satisfying[#satisfying + 1] = candidate;
+    end
+  end
+  entry.Satisfying = satisfying;
+  entry.SatisfyingBase = satisfyingBase;
+  return entry;
+end
+
 -- Plans every major's region. Called once, from the first __SetStartMajor
 -- call, when the stock script has built majorList and divided the regions
 -- but placed nobody yet. The plot inside each region is chosen later, when
@@ -527,7 +633,7 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
     local candidates, centre = CollectRegionCandidates(self, r, plotIndices);
     RegionCentres[r] = centre;
     candidateTotal = candidateTotal + #candidates;
-    regions[r] = { Index = r, Candidates = candidates };
+    regions[r] = { Index = r, Candidates = candidates, Plots = plotIndices };
     local weightedPositive = 0;
     local desertOnly = 0;
     local edgeOnly = 0;
@@ -795,7 +901,7 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
     end
   end
 
-  local plan = { ByRegion = {}, ByListIndex = {}, Order = {}, RegionCount = regionCount, Civs = civs };
+  local plan = { ByRegion = {}, ByListIndex = {}, Order = {}, RegionCount = regionCount, Civs = civs, Regions = regions };
 
   for n = 1, #civs do
     local civ = civs[n];
@@ -804,21 +910,7 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
     if chosenRegion ~= greedyRegion[n] then
       planLabel = "matched";
     end
-    -- A civilization with a strict profile is judged by it when its region
-    -- satisfies the strict rule, by the standard profile otherwise.
-    local entryProfile = civ.Profile;
-    local entryMode = civ.EnforceMode;
-    local entryLevel = "-";
-    if civ.Strict ~= nil and civ.EnforceMode == "all" and chosenRegion ~= nil then
-      local best = civ.BestByRegion[chosenRegion];
-      if best ~= nil and best.Level == 2 then
-        entryProfile = civ.Strict;
-        entryMode = "strict";
-        entryLevel = "strict";
-      else
-        entryLevel = "standard";
-      end
-    end
+    local _, entryMode, entryLevel = RuleInRegion(civ, chosenRegion);
 
     print(
       "RBS_BIAS player=" .. tostring(civ.PlayerID)
@@ -843,12 +935,6 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
         ListIndex = civ.ListIndex,
         PlayerID = civ.PlayerID,
         CivType = civ.CivType,
-        Profile = entryProfile,
-        Enforced = civ.Enforced,
-        EnforceMode = entryMode,
-        Level = entryLevel,
-        Region = chosenRegion,
-        Candidates = regions[chosenRegion].Candidates,
         Plot = nil,
         BasePlot = nil,
         Satisfied = false,
@@ -859,42 +945,9 @@ local function PlanMajorRegions(self, firstRegionIndex, firstRegionPlots)
         Mode = "BASE",
         Forced = false
       };
+      SetEntryRegion(entry, civ, chosenRegion, regions[chosenRegion].Candidates);
       plan.ByRegion[chosenRegion] = entry;
       plan.ByListIndex[civ.ListIndex] = entry;
-
-      -- The region's plots that satisfy its civilization's enforced tiers
-      -- (every valid plot for an unenforced one): what the look-ahead
-      -- protects for this region while earlier regions pick.
-      local satisfying = {};
-      local satisfyingBase = nil;
-      if entry.Profile.Base ~= nil then
-        satisfyingBase = {};
-      end
-      local candidates = entry.Candidates;
-      for c = 1, #candidates do
-        local candidate = candidates[c];
-        local keep = AllowedFor(entry.Profile, candidate);
-        if keep and #entry.Enforced > 0 then
-          if candidate.Nearby == nil then
-            candidate.Nearby = CollectWithin(candidate.Plot, TERRAIN_RANGE);
-          end
-          local flags = EvaluatePlot(entry.Profile, candidate.Plot, candidate.Nearby);
-          keep = TiersMet(flags, entry.Enforced);
-          if satisfyingBase ~= nil and not keep then
-            -- Plots that meet the standard rule but not the strict one: the
-            -- look-ahead's second line of protection for this region.
-            local baseFlags = EvaluatePlot(entry.Profile.Base, candidate.Plot, candidate.Nearby);
-            if TiersMet(baseFlags, entry.Enforced) then
-              satisfyingBase[#satisfyingBase + 1] = candidate;
-            end
-          end
-        end
-        if keep then
-          satisfying[#satisfying + 1] = candidate;
-        end
-      end
-      entry.Satisfying = satisfying;
-      entry.SatisfyingBase = satisfyingBase;
     end
   end
 
@@ -909,4 +962,5 @@ Bias.AllowedFor = AllowedFor;
 Bias.TileBonusFor = TileBonusFor;
 Bias.BestCandidateForCiv = BestCandidateForCiv;
 Bias.GetSeed = GetSeed;
+Bias.SetEntryRegion = SetEntryRegion;
 Bias.PlanMajorRegions = PlanMajorRegions;

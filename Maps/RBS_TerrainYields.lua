@@ -37,6 +37,10 @@ local TerraformRefused = Shared.TerraformRefused;
 local RecordTerraform = Shared.RecordTerraform;
 local RecordTerraformFailure = Shared.RecordTerraformFailure;
 local YieldTarget = Shared.YieldTarget;
+local LoadResourceTerrains = Shared.LoadResourceTerrains;
+local ResourceKept = Shared.ResourceKept;
+local CivTerrain = Shared.CivTerrain;
+local CapFlattenKept = Shared.CapFlattenKept;
 
 local YIELD_CHANGE_DISTANCE = 2;
 local TRIM_DISTANCE = 2;
@@ -46,7 +50,9 @@ local TRIM_DISTANCE = 2;
 -- CAP_RICH_KEPT richer tiles. Food alone can make a standard tile, so real
 -- 2 food and 2 production tiles have floors of their own, in the first ring
 -- and in both rings together, and no cut takes the first ring's production
--- below CAP_PRODUCTION_FLOOR (the stock top-up's threshold).
+-- below CAP_PRODUCTION_FLOOR (the stock top-up's threshold). The cap's
+-- flattening (CapFlatten) leaves at least CAP_HILLS_KEPT hills one or two
+-- tiles out.
 local CAP_STANDARD = 4;
 local CAP_STANDARD_FLOOR = { 2, 3 };
 local CAP_RICH_KEPT = 2;
@@ -54,6 +60,7 @@ local CAP_EVEN_HALF = 2;
 local CAP_EVEN_FLOOR_RING1 = 1;
 local CAP_EVEN_FLOOR = 3;
 local CAP_PRODUCTION_FLOOR = 5;
+local CAP_HILLS_KEPT = 2;
 local YIELD_FEATURE_KEY_OFFSET = 8000;
 local TERRAIN_SWAP_KEY_OFFSET = 8500;
 local HILLS_KEY_OFFSET = 8750;
@@ -61,6 +68,7 @@ local TRIM_RESOURCE_KEY_OFFSET = 9000;
 local TRIM_FEATURE_KEY_OFFSET = 9500;
 local CAP_RESOURCE_KEY_OFFSET = 11000;
 local CAP_FEATURE_KEY_OFFSET = 11500;
+local CAP_FLATTEN_KEY_OFFSET = 12000;
 
 -- The lift's woods, rainforest or oasis: one to YIELD_CHANGE_DISTANCE out,
 -- no feature, open (OpenTerraformPlot), a feature the plot can have. Woods,
@@ -152,8 +160,10 @@ end
 -- seed-derived key, then the plot index. With need ("Food" or
 -- "Production"), only a swap that raises that yield, the largest gain of it
 -- first. swaps is the terrain map to read (data.SwapTo, or data.HillsTo for
--- the hills) and keyOffset its tie-break keys. No hills on the coast: the
--- map script has already marked its coastal lowlands there, which are flat.
+-- the hills) and keyOffset its tie-break keys; the terrain it gives becomes
+-- the civilization's own form where it has one (CivTerrain). No hills on the
+-- coast: the map script has already marked its coastal lowlands there,
+-- which are flat.
 local function FindTerrainSwap(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed, need, swaps, keyOffset)
   local best = nil;
   local nearby = startRecord.Nearby;
@@ -168,6 +178,10 @@ local function FindTerrainSwap(state, data, yields, startRecord, protection, res
       local plot = entry.Plot;
       local oldTerrain = plot:GetTerrainType();
       local newTerrain = swaps[oldTerrain];
+      if newTerrain ~= nil then
+        -- An open plot holds no resource (OpenTerraformPlot).
+        newTerrain = CivTerrain(startRecord, plot, newTerrain, data, nil);
+      end
       if newTerrain ~= nil and protection.Terrains[oldTerrain] ~= true
         and not (swaps == data.HillsTo and plot:IsCoastalLand()) then
         local featureIndex = plot:GetFeatureType();
@@ -484,6 +498,100 @@ local function FindCapCut(state, data, yields, startRecord, protection, reserved
   return best;
 end
 
+-- The cap's last rung (CapFlatten), when FindCapCut has nothing left: a
+-- hill one or two tiles out flattened (HILL_FLATTENS; the flat terrain
+-- becomes the civilization's own form where it has one, CivTerrain), never
+-- for a civilization in CAP_FLATTEN_KEPT and only while the start keeps
+-- more than CAP_HILLS_KEPT hills there. Not a terrain the civilization's
+-- bias or ability protects; the feature must be valid on the flat terrain
+-- (Feature_ValidTerrains; without that table, only a plot with no feature)
+-- and the resource may sit there (ResourceKept); no start, natural wonder
+-- or impassable plot, no coastal plot (its cliffs would stay on flat land),
+-- no plot an earlier change of the balance touched (state.ChangedPlots),
+-- every other start more than max(distance, TERRAFORM_ISOLATION) away, not
+-- refused before. The cut must lower the score, and the cap's floors hold
+-- as in FindCapCut: standard tiles per ring, the even tiles and the first
+-- ring's production. The second ring
+-- first (the capital's own hills stay longest), then the largest loss, the
+-- seed-derived key, the plot index.
+local function FindCapFlatten(state, data, yields, resourceTerrains, startRecord, protection, reservedStartPlots, ownerStarts, seed)
+  if CapFlattenKept(startRecord) then
+    return nil;
+  end
+  local nearby = startRecord.Nearby;
+  local hills = 0;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    if entry.Distance >= 1 and entry.Distance <= 2 and not entry.Plot:IsImpassable()
+      and data.Hills[entry.Plot:GetTerrainType()] == true then
+      hills = hills + 1;
+    end
+  end
+  if hills <= CAP_HILLS_KEPT then
+    return nil;
+  end
+  local standard, rich, even, ringProduction = TileCounts(startRecord, yields);
+  local civCredit = CivBonusCredit(startRecord);
+  local best = nil;
+  for n = 1, #nearby do
+    local entry = nearby[n];
+    local plot = entry.Plot;
+    local distance = entry.Distance;
+    local oldTerrain = plot:GetTerrainType();
+    local flat = data.FlatTo[oldTerrain];
+    if distance >= 1 and distance <= 2 and flat ~= nil
+      and protection.Terrains[oldTerrain] ~= true
+      and reservedStartPlots[entry.PlotIndex] ~= true
+      and not plot:IsWater()
+      and not plot:IsNaturalWonder()
+      and not plot:IsImpassable()
+      and not plot:IsCoastalLand()
+      and not (state.ChangedPlots ~= nil and state.ChangedPlots[entry.PlotIndex] == true)
+      and not TerraformRefused(state, "cap_flatten", entry.PlotIndex)
+      and IsCloserThanOthers(entry.PlotIndex, math.max(distance, TERRAFORM_ISOLATION), startRecord.PlotIndex, ownerStarts) then
+      flat = CivTerrain(startRecord, plot, flat, data, resourceTerrains);
+      local featureIndex = plot:GetFeatureType();
+      local featureKept = featureIndex == nil or featureIndex < 0
+        or (data.ValidTerrains ~= nil and data.ValidTerrains[featureIndex] ~= nil
+          and data.ValidTerrains[featureIndex][flat] == true);
+      local value = (yields.Terrain[oldTerrain] or 0) - (yields.Terrain[flat] or 0);
+      local foodValue = (yields.Food.Terrain[oldTerrain] or 0) - (yields.Food.Terrain[flat] or 0);
+      local loss = ScoreWeight(distance) * value + civCredit - CivBonusCredit(startRecord, entry.PlotIndex, flat);
+      if featureKept and loss > 0 and ResourceKept(plot, flat, resourceTerrains) then
+        local tile = PlotScoredYield(plot, yields);
+        local allowed = not (tile >= CAP_STANDARD and tile - value < CAP_STANDARD)
+          or standard[distance] > CAP_STANDARD_FLOOR[distance];
+        local tileFood = PlotScoredYield(plot, yields.Food);
+        local tileProduction = tile - tileFood;
+        local productionLoss = value - foodValue;
+        if tileFood >= CAP_EVEN_HALF and tileProduction >= CAP_EVEN_HALF
+          and (tileFood - foodValue < CAP_EVEN_HALF or tileProduction - productionLoss < CAP_EVEN_HALF)
+          and (even[1] + even[2] <= CAP_EVEN_FLOOR or (distance == 1 and even[1] <= CAP_EVEN_FLOOR_RING1)) then
+          allowed = false;
+        end
+        if distance == 1 and productionLoss > 0 and ringProduction - productionLoss < CAP_PRODUCTION_FLOOR then
+          allowed = false;
+        end
+        if allowed then
+          local key = GetTieBreakKey(seed, startRecord.PlotIndex, CAP_FLATTEN_KEY_OFFSET + flat, entry.PlotIndex);
+          local better = best == nil
+            or distance > best.Distance
+            or (distance == best.Distance and loss > best.Loss)
+            or (distance == best.Distance and loss == best.Loss and key < best.Key)
+            or (distance == best.Distance and loss == best.Loss and key == best.Key and entry.PlotIndex < best.PlotIndex);
+          if better then
+            best = {
+              Plot = plot, PlotIndex = entry.PlotIndex, Distance = distance, Kind = "cap_flatten", From = oldTerrain,
+              To = flat, Loss = loss, Key = key
+            };
+          end
+        end
+      end
+    end
+  end
+  return best;
+end
+
 -- Step 2, the bonus evening where the terrain balance runs: land starts
 -- from the lowest score up, scored after the chop step; the target is the
 -- median score (Target "median"; any other value: the average rounded up,
@@ -496,8 +604,11 @@ end
 -- Then, when Trim, a start above target + TrimMargin is trimmed: a bonus
 -- resource (FindTrimResource), else woods or rainforest (FindTrimFeature),
 -- the largest loss first, until it is no longer above; with CapMax, a start
--- the trim left above target + CapMargin goes on with FindCapCut, down to
--- the same target + TrimMargin. Bonus placements go to placements as in the average mode; every other change to state.Changes.
+-- the trim left above target + CapMargin goes on with FindCapCut, and with
+-- CapFlatten FindCapFlatten once no cut is left, down to the same target +
+-- TrimMargin. A start at least YieldFarGap below the target before its lift
+-- may make YieldFarExtra more changes. Bonus placements go to placements as
+-- in the average mode; every other change to state.Changes.
 local function EvenBonusToMedian(state, starts, reservedStartPlots, ownerStarts, seed, placements)
   local settings = state.Settings;
   local yields = LoadBonusYields();
@@ -506,6 +617,7 @@ local function EvenBonusToMedian(state, starts, reservedStartPlots, ownerStarts,
     return;
   end
   local data = LoadTerraformData();
+  local resourceTerrains = LoadResourceTerrains();
 
   local land, total = LandStartsByScore(starts, yields);
   if #land == 0 then
@@ -530,8 +642,13 @@ local function EvenBonusToMedian(state, starts, reservedStartPlots, ownerStarts,
     -- BonusMax, raised by BonusExtra once no feature or swap is left.
     local bonusLimit = settings.BonusMax;
     local extraLimit = settings.BonusMax + (settings.BonusExtra or 0);
+    -- YieldMaxChanges, or YieldFarExtra more for a start far below target.
+    local liftLimit = settings.YieldMaxChanges;
+    if settings.YieldFarGap ~= nil and settings.YieldFarExtra ~= nil and target - score >= settings.YieldFarGap then
+      liftLimit = liftLimit + settings.YieldFarExtra;
+    end
 
-    while added + features + terrains + hills < settings.YieldMaxChanges and score < target do
+    while added + features + terrains + hills < liftLimit and score < target do
       local bonusOpen = added < bonusLimit;
       local hillsOpen = hills < (settings.HillsMax or 0);
       local need = nil;
@@ -622,22 +739,37 @@ local function EvenBonusToMedian(state, starts, reservedStartPlots, ownerStarts,
     end
     while capped < capLimit and score > target + settings.TrimMargin do
       local cut = FindCapCut(state, data, yields, startRecord, protection, reservedStartPlots, ownerStarts, seed);
+      if cut == nil and settings.CapFlatten then
+        cut = FindCapFlatten(state, data, yields, resourceTerrains, startRecord, protection, reservedStartPlots, ownerStarts,
+          seed);
+      end
       if cut == nil then
         break;
       end
-      local names = (cut.Kind == "cap_resource") and data.ResourceName or data.FeatureName;
-      local left = -1;
-      if cut.Kind == "cap_resource" then
-        ResourceBuilder.SetResourceType(cut.Plot, -1);
-        left = cut.Plot:GetResourceType();
-      elseif not ChangeFeature(state, cut.Plot, -1) then
-        left = cut.Plot:GetFeatureType();
-      end
-      if left == -1 then
-        capped = capped + 1;
-        RecordTerraform(state, startRecord, cut.Kind, cut, TypeName(names, cut.Type), "-", -cut.Loss, -1);
+      if cut.Kind == "cap_flatten" then
+        if ChangeTerrain(state, cut.Plot, cut.To) then
+          capped = capped + 1;
+          RecordTerraform(state, startRecord, cut.Kind, cut, TypeName(data.TerrainName, cut.From),
+            TypeName(data.TerrainName, cut.To), -cut.Loss, cut.To);
+        else
+          RecordTerraformFailure(state, startRecord, cut.Kind, cut, TypeName(data.TerrainName, cut.To),
+            TypeName(data.TerrainName, cut.Plot:GetTerrainType()));
+        end
       else
-        RecordTerraformFailure(state, startRecord, cut.Kind, cut, "-", TypeName(names, left));
+        local names = (cut.Kind == "cap_resource") and data.ResourceName or data.FeatureName;
+        local left = -1;
+        if cut.Kind == "cap_resource" then
+          ResourceBuilder.SetResourceType(cut.Plot, -1);
+          left = cut.Plot:GetResourceType();
+        elseif not ChangeFeature(state, cut.Plot, -1) then
+          left = cut.Plot:GetFeatureType();
+        end
+        if left == -1 then
+          capped = capped + 1;
+          RecordTerraform(state, startRecord, cut.Kind, cut, TypeName(names, cut.Type), "-", -cut.Loss, -1);
+        else
+          RecordTerraformFailure(state, startRecord, cut.Kind, cut, "-", TypeName(names, left));
+        end
       end
       score = StartScore(startRecord, yields);
     end
@@ -666,6 +798,7 @@ local function EvenBonusToMedian(state, starts, reservedStartPlots, ownerStarts,
       .. " hills=" .. tostring(hills)
       .. " mix_before=" .. tostring(foodBefore) .. "," .. tostring(productionBefore)
       .. " mix_after=" .. tostring(food) .. "," .. tostring(production)
+      .. " limit=" .. tostring(liftLimit)
     );
   end
 

@@ -23,7 +23,7 @@ include "RBS_Mountains";
 RoseBetterStarts.Shared = RoseBetterStarts.Shared or {};
 local Shared = RoseBetterStarts.Shared;
 
-local VERSION = 15;
+local VERSION = 16;
 -- Diagnostic log lines (luxuries per start). Development copies keep them on;
 -- a release ships with false. They only print: nothing they compute reaches
 -- the map or the fingerprint, so peers with different settings still match.
